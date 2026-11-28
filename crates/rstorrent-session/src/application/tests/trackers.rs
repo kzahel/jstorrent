@@ -603,10 +603,10 @@ async fn authenticated_https_tracker_introduces_pinned_libtorrent_peer() {
     let tracker_url = std::env::var("RSTORRENT_INTEROP_TRACKER_URL")
         .expect("RSTORRENT_INTEROP_TRACKER_URL is required");
     assert!(tracker_url.starts_with("https://127.0.0.1:"));
-    let torrent_id = std::env::var("RSTORRENT_INTEROP_INFO_HASH")
+    let info_hash = std::env::var("RSTORRENT_INTEROP_INFO_HASH")
         .expect("RSTORRENT_INTEROP_INFO_HASH is required");
-    assert_eq!(torrent_id.len(), 40);
-    assert!(torrent_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(info_hash.len(), 40);
+    assert!(info_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let root_pem = fs::read(
         std::env::var("RSTORRENT_INTEROP_ROOT_PEM")
             .expect("RSTORRENT_INTEROP_ROOT_PEM is required"),
@@ -621,14 +621,14 @@ async fn authenticated_https_tracker_introduces_pinned_libtorrent_peer() {
     let mut service = ApplicationService::open(config(&root))
         .await
         .expect("open controlled application");
-    service
+    let added = service
         .dispatch(RequestEnvelope {
             version: CONTROL_VERSION,
             request_id: "authenticated-https-interop-add".to_owned(),
             expected_revision: None,
             command: Command::AddMagnet {
                 magnet: format!(
-                    "magnet:?xt=urn:btih:{torrent_id}&tr={}",
+                    "magnet:?xt=urn:btih:{info_hash}&tr={}",
                     percent_encode_magnet_value(&tracker_url)
                 ),
                 storage_root: "downloads".to_owned(),
@@ -639,6 +639,10 @@ async fn authenticated_https_tracker_introduces_pinned_libtorrent_peer() {
         })
         .await
         .expect("add authenticated HTTPS tracker magnet");
+    let Some(CommandResult::AddTorrent { result }) = added.result else {
+        panic!("authenticated HTTPS magnet should return its torrent ID");
+    };
+    let torrent_id = result.torrent_id;
 
     let snapshot = tokio::time::timeout(Duration::from_secs(45), async {
         for sequence in 0_u64.. {
@@ -673,6 +677,25 @@ async fn authenticated_https_tracker_introduces_pinned_libtorrent_peer() {
     );
     assert_eq!(trackers[0].last_peer_count, Some(1));
     assert_eq!(trackers[0].last_error, None);
+
+    let completion_receipt = PathBuf::from(
+        std::env::var_os("RSTORRENT_INTEROP_COMPLETION_RECEIPT")
+            .expect("completion receipt path is required"),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !completion_receipt
+            .try_exists()
+            .expect("check tracker receipt")
+        {
+            service
+                .reconcile_admission()
+                .await
+                .expect("reconcile completed transfer");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("tracker did not acknowledge the completed announce");
 
     service.shutdown().await.expect("shutdown application");
 }

@@ -432,6 +432,10 @@ up.
 
 ### 1. Session Store Schema And Domain Internals
 
+Tactical [405](../tactical/405-store-tests-tracker-and-android-diagnostics.md)
+grouped the 71 inline store tests by behavior. The test modules and their
+shared fixtures are in `store/tests/`. The store source is 7,116 lines.
+
 Keep `SessionStore` as the sole owner of its SQLite connection and the
 transactions on that connection. The private settings-persistence boundary
 from Tactical `084` demonstrates the appropriate pattern: focused functions
@@ -582,7 +586,12 @@ complete maintained module to `clients/android`. Compose, SAF, foreground-
 service, generated Rust/Kotlin, ABI packaging, Gradle, and controlled evidence
 owners remain together.
 
-The 794-line legacy `EngineService` and the active `ProductEngineService`
+Tactical [405](../tactical/405-store-tests-tracker-and-android-diagnostics.md)
+moved controlled MSE work, admission, IPv6, unmetered-network, and bandwidth
+diagnostics into `ProductEngineDiagnostics`. They run in the scope owned by
+`ProductEngineService` and use its client readiness and command path.
+
+The legacy `EngineService` and the active `ProductEngineService`
 still share the application package and manifest, and `MainActivity` can still
 invoke both. That is now the remaining cleanup boundary. Removing the retained
 Tactical 004/005 diagnostics, moving them to a diagnostic-only build variant,

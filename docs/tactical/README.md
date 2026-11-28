@@ -1,5 +1,9 @@
 # Implementation Tactical Docs
 
+- [405 — Store tests, tracker interop, and Android diagnostics](405-store-tests-tracker-and-android-diagnostics.md)
+  groups store coverage, repairs HTTPS interop verification, and extracts
+  Android engine diagnostics.
+
 - [404 — Application callbacks and tests](404-application-callbacks-and-tests.md)
   moves the engine callback adapters and groups the application test suite.
 

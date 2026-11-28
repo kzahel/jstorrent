@@ -21,6 +21,7 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 import libtorrent as lt
 
+from application_identity import torrent_id_from_add
 from first_verified_piece import (
     ScenarioFailure,
     add_seed,
@@ -51,9 +52,11 @@ class ControlledHttpTracker:
         https: bool = False,
         certificate_root: Path | None = None,
         trusted_chain: bool = False,
+        completion_receipt: Path | None = None,
     ) -> None:
         self.info_hash = bytes.fromhex(info_hash)
         self.peer_port = peer_port
+        self.completion_receipt = completion_receipt
         self.https = https
         self.events: list[str] = []
         self.requests: list[str] = []
@@ -292,6 +295,8 @@ class ControlledHttpTracker:
         with self.changed:
             self.requests.append(request.path)
             self.events.append(event)
+            if event == "completed" and self.completion_receipt is not None:
+                self.completion_receipt.touch()
             self.changed.notify_all()
 
 
@@ -355,7 +360,7 @@ def run(binary: Path, root: Path, *, https: bool) -> dict[str, Any]:
             payload_root,
             timeout_seconds=TRANSFER_TIMEOUT_SECONDS,
         )
-        exchange(
+        added = exchange(
             process,
             envelope(
                 "add-http-tracker",
@@ -371,6 +376,7 @@ def run(binary: Path, root: Path, *, https: bool) -> dict[str, Any]:
         completion = wait_for_complete(
             process,
             fixture,
+            torrent_id_from_add(added),
             timeout_seconds=TRANSFER_TIMEOUT_SECONDS,
         )
         tracker.wait_for_event("started")
@@ -410,6 +416,7 @@ def run(binary: Path, root: Path, *, https: bool) -> dict[str, Any]:
 
 def run_authenticated(repository: Path, root: Path) -> dict[str, Any]:
     fixture = create_fixture(root)
+    completion_receipt = root / "completed-announce"
     diagnostics: list[str] = []
     session = create_session()
     handle: lt.torrent_handle | None = None
@@ -428,6 +435,7 @@ def run_authenticated(repository: Path, root: Path) -> dict[str, Any]:
             https=True,
             certificate_root=root / "tls",
             trusted_chain=True,
+            completion_receipt=completion_receipt,
         )
         tracker.start()
         if tracker.root_certificate is None:
@@ -440,6 +448,7 @@ def run_authenticated(repository: Path, root: Path) -> dict[str, Any]:
                 "RSTORRENT_INTEROP_INFO_HASH": fixture.info_hash,
                 "RSTORRENT_INTEROP_ROOT_PEM": str(tracker.root_certificate),
                 "RSTORRENT_INTEROP_APPLICATION_ROOT": str(application_root),
+                "RSTORRENT_INTEROP_COMPLETION_RECEIPT": str(completion_receipt),
             }
         )
         completed = subprocess.run(
