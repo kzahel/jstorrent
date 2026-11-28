@@ -15,10 +15,10 @@ import {
 } from "./validation";
 import { clientSettingsRuntimeFixture } from "./test-support/client-settings";
 import { libraryItemView, librarySnapshot } from "./test-support/library-media";
+import { peerBatch } from "./test-support/peer-view";
 import { reduceUpdateBatch } from "./view-set-reducer";
 
 const TEST_TORRENT_ID = "t1-00000000000000000000000000000000";
-const OTHER_TORRENT_ID = "t1-11111111111111111111111111111111";
 
 describe("large file selection response", () => {
   it("accepts metadata-bounded legacy arrays above the former 512-KiB response ceiling", () => {
@@ -525,72 +525,6 @@ describe("torrent ETA validation", () => {
   });
 });
 
-describe("peer view validation", () => {
-  it("accepts bounded active peers and rejects cross-torrent rows", () => {
-    const batch = peerBatch(TEST_TORRENT_ID);
-    expect(decodeUpdateBatch(JSON.stringify(batch)).updates).toHaveLength(1);
-    batch.updates[0]!.snapshot.peers[0]!.torrent_id = OTHER_TORRENT_ID;
-    expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(
-      /another torrent/,
-    );
-  });
-
-  it("accepts typed flags and rejects duplicate flag state", () => {
-    const batch = peerBatch(TEST_TORRENT_ID);
-    batch.updates[0]!.snapshot.peers[0]!.peer_flags = [
-      "incoming",
-      "extension_protocol",
-      "utp",
-    ];
-    expect(decodeUpdateBatch(JSON.stringify(batch)).updates).toHaveLength(1);
-    batch.updates[0]!.snapshot.peers[0]!.peer_flags = ["incoming", "incoming"];
-    expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(
-      /flags contain duplicates/,
-    );
-    batch.updates[0]!.snapshot.peers[0]!.peer_flags = Array(17).fill(
-      "incoming",
-    );
-    expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(
-      /flags exceed their bound/,
-    );
-    batch.updates[0]!.snapshot.peers[0]!.peer_flags = ["invented"];
-    expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(
-      ContractError,
-    );
-  });
-
-  it("accepts known MSE methods and rejects invented methods", () => {
-    const batch = peerBatch(TEST_TORRENT_ID);
-    batch.updates[0]!.snapshot.peers[0]!.mse_method = "rc4";
-    expect(decodeUpdateBatch(JSON.stringify(batch)).updates).toHaveLength(1);
-    batch.updates[0]!.snapshot.peers[0]!.mse_method = "invented";
-    expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(
-      ContractError,
-    );
-  });
-});
-
-describe("swarm view validation", () => {
-  it("accepts coherent bounded registry state and rejects oversized or inconsistent counts", () => {
-    const batch = swarmBatch();
-    expect(decodeUpdateBatch(JSON.stringify(batch)).updates).toHaveLength(1);
-    batch.updates[0]!.snapshot.maximum_records = 1_001;
-    expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(
-      /record maximum must be an integer in range/,
-    );
-    const inconsistent = swarmBatch();
-    inconsistent.updates[0]!.snapshot.counts.connected = 1;
-    expect(() => decodeUpdateBatch(JSON.stringify(inconsistent))).toThrow(
-      /counts are inconsistent/,
-    );
-    const malformed = swarmBatch();
-    malformed.updates[0]!.snapshot.peers[0]!.payload_downloaded_bytes = "rounded";
-    expect(() => decodeUpdateBatch(JSON.stringify(malformed))).toThrow(
-      /downloaded payload must be a bounded canonical decimal/,
-    );
-  });
-});
-
 describe("torrent display-name validation", () => {
   it("bounds verified and provisional source names independently", () => {
     const batch = torrentBatch("Verified torrent");
@@ -727,47 +661,6 @@ describe("checker progress validation", () => {
     torrent.checking.pieces_mismatched = 1;
     expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(
       /outcome counters do not equal processed pieces/,
-    );
-  });
-});
-
-describe("tracker view validation", () => {
-  it("fills tracker timing an older host does not send with null", () => {
-    // Desktop 0.3.0 and Android 1.0.28 predate these fields
-    // (compat/captures, Tactical 359); absent there means unknown.
-    const batch = trackerBatch();
-    const tracker = batch.updates[0]!.snapshot.trackers[0]! as Record<string, unknown>;
-    delete tracker.next_action_at_millis;
-    delete tracker.last_success_at_millis;
-    delete tracker.last_failure_at_millis;
-    const update = decodeUpdateBatch(JSON.stringify(batch)).updates[0]!;
-    expect(update.type === "snapshot" && update.snapshot.type === "trackers"
-      ? update.snapshot.trackers[0]
-      : null).toMatchObject({
-      next_action_at_millis: null,
-      last_success_at_millis: null,
-      last_failure_at_millis: null,
-    });
-  });
-
-  it("requires a canonical server clock and tracker instants", () => {
-    for (const clock of ["-1", "1.5", "01", "184467440737095516160"]) {
-      expect(() => decodeUpdateBatch(JSON.stringify({ ...trackerBatch(), server_now_millis: clock }))).toThrow(ContractError);
-    }
-    // Hosts before 0.3.1 send no clock (and no tracker instants): it defaults to 0.
-    const legacy = trackerBatch() as Partial<ReturnType<typeof trackerBatch>>;
-    delete legacy.server_now_millis;
-    expect(decodeUpdateBatch(JSON.stringify(legacy)).server_now_millis).toBe("0");
-    const batch = trackerBatch();
-    batch.updates[0]!.snapshot.trackers[0]!.next_action_at_millis = "-1";
-    expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(ContractError);
-  });
-  it("accepts bounded state and rejects an oversized retained error", () => {
-    const batch = trackerBatch();
-    expect(decodeUpdateBatch(JSON.stringify(batch)).updates).toHaveLength(1);
-    batch.updates[0]!.snapshot.trackers[0]!.last_error = "x".repeat(257);
-    expect(() => decodeUpdateBatch(JSON.stringify(batch))).toThrow(
-      /last error exceeds 256 bytes/,
     );
   });
 });
@@ -1262,54 +1155,6 @@ function diskBatch() {
   };
 }
 
-function trackerBatch() {
-  return {
-    api_version: 1,
-    server_now_millis: "0",
-    view_set_id: "vs_000102030405060708090a0b0c0d0e0f",
-    epoch: "1",
-    base_cursor: "0",
-    cursor: "1",
-    durable_revision: "1",
-    updates: [
-      {
-        type: "snapshot" as const,
-        view_id: "torrent-trackers",
-        snapshot: {
-          type: "trackers" as const,
-          torrent_id: TEST_TORRENT_ID,
-          state: "available",
-          page: { offset: 0, limit: 1024, total: 1, next_offset: null },
-          trackers: [
-            {
-              tracker_id: "000000:000000",
-              url: "udp://tracker.example:6969",
-              transport: "udp",
-              security: "unencrypted",
-              source: "magnet",
-              tier: 0,
-              status: "retry_wait",
-              announce_event: null,
-              total_attempts: 1,
-              consecutive_failures: 1,
-              last_connection_family: null,
-              last_peer_count: null,
-              seeders: null,
-              leechers: null,
-              interval_seconds: null,
-              next_action: "retry",
-              next_action_at_millis: "17000",
-              last_success_at_millis: null,
-              last_failure_at_millis: "100",
-              last_error: "timeout",
-            },
-          ],
-        },
-      },
-    ],
-  };
-}
-
 function torrentBatch(displayName: string) {
   return {
     api_version: 1,
@@ -1377,143 +1222,6 @@ function torrentBatch(displayName: string) {
               archived: false,
               delete_data_supported: true,
               force_recheck_available: true,
-            },
-          ],
-        },
-      },
-    ],
-  };
-}
-
-function peerBatch(torrentId: string) {
-  return {
-    api_version: 1,
-    server_now_millis: "0",
-    view_set_id: "vs_000102030405060708090a0b0c0d0e0f",
-    epoch: "1",
-    base_cursor: "0",
-    cursor: "1",
-    durable_revision: "1",
-    updates: [
-      {
-        type: "snapshot" as const,
-        view_id: "torrent-peers",
-        snapshot: {
-          type: "peers" as const,
-          torrent_id: torrentId,
-          peers: [
-            {
-              connection_id: "1",
-              torrent_id: torrentId,
-              peer_record_id: "2",
-              direction: "outgoing",
-              transport: "tcp",
-              lifecycle: "protocol_handshaking",
-              role: "metadata",
-              peer_flags: undefined as string[] | undefined,
-              mse_method: undefined as string | undefined,
-              lifecycle_age_millis: "5",
-              remote_endpoint: "127.0.0.1:6881",
-              local_endpoint: null,
-              sources: ["magnet_hint"],
-              peer_id: null,
-              client_name: null,
-              supports_extensions: null,
-              supports_ut_metadata: null,
-              local_interested: null,
-              remote_interested: null,
-              remote_choking: null,
-              local_choking: null,
-              available_piece_count: null,
-              wanted_piece_count: null,
-              payload_download_rate_bytes: null,
-              payload_downloaded_bytes: null,
-              protocol_download_rate_bytes: null,
-              protocol_downloaded_bytes: null,
-              payload_upload_rate_bytes: null,
-              payload_uploaded_bytes: null,
-              pending_requests: null,
-              target_requests: null,
-              queued_payload_bytes: null,
-              oldest_request_age_millis: null,
-              request_timeout_millis: null,
-              request_phase: null,
-              connected_age_millis: null,
-              last_useful_age_millis: null,
-              last_payload_age_millis: null,
-              disconnect_reason: null,
-              capabilities: {
-                local_endpoint: "unsupported",
-                client_name: "unsupported",
-                ut_metadata: "unavailable",
-                interest_directions: "unavailable",
-                local_choke: "unsupported",
-                piece_availability: "unavailable",
-                protocol_rates: "unsupported",
-                upload: "unsupported",
-                metadata_stage: "unavailable",
-              },
-            },
-          ],
-        },
-      },
-    ],
-  };
-}
-
-function swarmBatch() {
-  return {
-    api_version: 1,
-    server_now_millis: "0",
-    view_set_id: "vs_000102030405060708090a0b0c0d0e0f",
-    epoch: "1",
-    base_cursor: "0",
-    cursor: "1",
-    durable_revision: "1",
-    updates: [
-      {
-        type: "snapshot" as const,
-        view_id: "torrent-swarm",
-        snapshot: {
-          type: "swarm" as const,
-          torrent_id: TEST_TORRENT_ID,
-          state: "active",
-          captured_millis: "1000",
-          maximum_records: 1000,
-          counts: {
-            total: 1,
-            eligible: 1,
-            not_connectable: 0,
-            dialing: 0,
-            connected: 0,
-            backed_off: 0,
-            failure_limited: 0,
-            banned: 0,
-          },
-          peers: [
-            {
-              peer_record_id: "1",
-              torrent_id: TEST_TORRENT_ID,
-              endpoint: "127.0.0.1:6881",
-              sources: ["tracker" as const],
-              state: "eligible" as const,
-              connectable: true,
-              first_observed_age_millis: "5000",
-              last_observed_age_millis: "100",
-              retry_in_millis: null,
-              dial_attempts: 1,
-              consecutive_failures: 0,
-              total_failures: 0,
-              last_dial_age_millis: "1000",
-              last_connected_age_millis: null,
-              last_failure: null,
-              last_failure_age_millis: null,
-              payload_downloaded_bytes: "9007199254740993",
-              payload_uploaded_bytes: "4503599627370497",
-              trust_points: 0,
-              hash_failures: 0,
-              valid_pieces: 0,
-              on_parole: false,
             },
           ],
         },

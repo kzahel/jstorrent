@@ -496,15 +496,17 @@ prerequisite.
 
 ### 3. Web Semantic Boundaries
 
-The web candidates are independent and should not be bundled automatically.
-The strongest is `validation.ts`: 2,478 lines and 15 recent touches now place
-API connection frames, settings, DHT, torrent/file/tracker/peer/swarm views,
-diagnostics, pieces, and disk pipelines behind one hand-authored semantic
-validator. Split those domains into private modules behind the same public
-decode facade and common bounded primitives. Generated JSON Schema remains
-the structural gate; the extraction must preserve every additional semantic
-bound and hostile-input test byte-for-byte in meaning. No validation
-framework change is implied.
+The tracker, peer, and swarm row validators now live in
+`clients/web/src/validation/tracker-and-peer-views.ts` with their focused
+tests. Both snapshot and patch decoding use those row checks. The public
+entry point is `validation.ts`, which went from 3,546 to 3,168 lines. The
+facade and the extracted validators share the bounded primitives in
+`validation/primitives.ts`.
+
+Frame, settings, DHT, torrent and file, diagnostics, piece, and disk rules
+remain candidates for independent extraction. Keep generated JSON Schema as
+the structural gate and preserve each domain's semantic bounds and
+mixed-version behavior.
 
 `LiveApplication` has a second clear seam: its class owns client connection,
 commands, desired views, and lifecycle through the first 592 lines, while the
