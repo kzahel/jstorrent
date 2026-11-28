@@ -1,12 +1,25 @@
 //! Tactical 391: PlaysVideo download manifests through the application.
 
-use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha1::{Digest, Sha1};
+use tokio::net::TcpListener;
+
+use super::super::{ApplicationConfig, ApplicationService};
+use super::support::{
+    add_store_torrent, config, serve_single_piece_peer, single_file_info, test_root,
+};
+use crate::control::encode_info_hash;
+use crate::{
+    CONTROL_VERSION, Command, CommandResult, RemovalDataPolicy, RequestEnvelope, SessionStore,
+    TorrentState,
+};
 
 fn sidecar(directory: &Path, info_hash: [u8; 20]) -> PathBuf {
-    directory.join(format!(
-        ".{}.jstorrent.json",
-        super::super::encode_info_hash(info_hash)
-    ))
+    directory.join(format!(".{}.jstorrent.json", encode_info_hash(info_hash)))
 }
 
 fn read_sidecar(path: &Path) -> Option<serde_json::Value> {
@@ -75,11 +88,7 @@ fn add_complete_torrent(
         &config.storage_roots,
     )
     .expect("open setup store");
-    let torrent_id = add_store_torrent(
-        &mut store,
-        request_id,
-        &super::super::encode_info_hash(info_hash),
-    );
+    let torrent_id = add_store_torrent(&mut store, request_id, &encode_info_hash(info_hash));
     store
         .record_metadata(&torrent_id, raw_info)
         .expect("record metadata");
@@ -106,7 +115,7 @@ fn add_served_magnet(
         &configuration.storage_roots,
     )
     .expect("open setup store");
-    let hex = super::super::encode_info_hash(info_hash);
+    let hex = encode_info_hash(info_hash);
     let response = store
         .handle_durable(&RequestEnvelope {
             version: CONTROL_VERSION,
@@ -138,7 +147,7 @@ async fn download_writes_manifest_once_payload_exists_and_strips_share_parameter
     let payload = vec![0x5a; 4 * 1024];
     let raw_info = single_file_info("video.mkv", &payload, payload.len());
     let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
-    let hex = super::super::encode_info_hash(info_hash);
+    let hex = encode_info_hash(info_hash);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind content peer");
@@ -420,7 +429,7 @@ fn private_torrent_manifest_magnets_omit_trackers() {
     let raw_info =
         b"d6:lengthi4e4:name4:test12:piece lengthi4e6:pieces20:aaaaaaaaaaaaaaaaaaaa7:privatei1ee";
     let info_hash: [u8; 20] = Sha1::digest(raw_info).into();
-    let hex = super::super::encode_info_hash(info_hash);
+    let hex = encode_info_hash(info_hash);
     let mut store = SessionStore::open(
         configuration
             .durable_profile_root()

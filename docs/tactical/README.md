@@ -1,5 +1,8 @@
 # Implementation Tactical Docs
 
+- [404 — Application callbacks and tests](404-application-callbacks-and-tests.md)
+  moves the engine callback adapters and groups the application test suite.
+
 - [403 — iOS AltStore PAL release takeover](403-ios-altstore-pal-takeover.md):
   original app identity, Rust signing and notarization, staged PAL package,
   physical upgrade qualification and canonical source promotion.

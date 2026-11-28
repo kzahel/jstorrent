@@ -448,7 +448,7 @@ def run_authenticated(repository: Path, root: Path) -> dict[str, Any]:
                 "test",
                 "-p",
                 "rstorrent-session",
-                "application::tests::authenticated_https_tracker_introduces_pinned_libtorrent_peer",
+                "application::tests::trackers::authenticated_https_tracker_introduces_pinned_libtorrent_peer",
                 "--",
                 "--ignored",
                 "--exact",

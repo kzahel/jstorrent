@@ -1,7 +1,7 @@
 # Code Organization And Refactoring
 
-Status: Living guidance with its latest quantitative snapshot measured at
-source commit `c545e91`; direction was reconciled on 2026-08-11 after
+Status: Living guidance with a repository-wide snapshot at source commit
+`c545e91`. Direction was reconciled on 2026-08-11 after
 completed Tacticals
 [`079`](../tactical/079-engine-driver-source-shape.md),
 [`080`](../tactical/080-session-view-subsystem-boundaries.md), and the
@@ -28,11 +28,9 @@ a bounded active-read planning seam beneath the existing storage child. The
 incoming socket remains its framed-IO owner while a bounded bridge attaches it
 to the existing swarm; no second scheduler, generic filesystem layer, upload
 service, or crate split was introduced.
-Current general pressure remains highest in
-the application callback/test topology, historical store internals, and role-
-specific peer bootstrap paths exposed by MSE. No standalone refactor is
-selected. The completed storage slice does not justify a generic resume,
-storage, or recovery framework.
+Tactical [404](../tactical/404-application-callbacks-and-tests.md) resolves
+the application callback and test placement issue. Historical store internals
+and role-specific peer bootstrap remain independent refactoring candidates.
 Tactical `157` subsequently resolves the repository-level Android graduation
 item by moving the complete module to `clients/android`; diagnostic/service
 isolation remains a separate bounded cleanup.
@@ -385,7 +383,7 @@ auth, and DHT owners have passed their latest feature tests and should remain
 intact unless later work exposes an independently changing policy, dependency,
 or lifecycle defect.
 
-## Recently Resolved Boundary
+## Recently Resolved Boundaries
 
 ### Session View And View-Set Boundaries
 
@@ -414,50 +412,25 @@ both controlled gateway delivery paths pass. Revisit this boundary only when
 a new projection, delivery policy, or measured coordinator problem reveals a
 specific seam.
 
+### Application Callback Adapters And Test Topology
+
+Tactical [404](../tactical/404-application-callbacks-and-tests.md) reduced
+`application.rs` from 20,724 lines at `b7d6e5e8` to about 6,760 lines.
+`application/store_checkpoint.rs` owns durable checkpoint callbacks.
+`application/view_activity.rs` translates download and handshake observations
+for the view and diagnostics owners. `ApplicationService` constructs both
+adapters and retains lifecycle, orchestration, and shutdown.
+
+The existing application tests now live in private modules under
+`application/tests/`, with shared fixtures beside them. Cross-layer scenarios
+still exercise the normal `ApplicationService` entry points.
+
 ## Most Likely Focused Opportunities
 
-These are independently selectable stories, ordered by current evidence
-rather than by a promise to execute them in sequence.
+These focused candidates can be selected independently as related work comes
+up.
 
-### 1. Application Callback Adapters And Test Topology
-
-Keep `ApplicationService` as the owner of the store, storage roots, torrent
-catalog and runtimes, command effects, view hub, and ordered application
-shutdown. Tactical `097` has already removed session-network composition; an
-umbrella application coordinator or command framework would obscure the
-remaining real owner.
-
-The concrete subordinate boundary is the engine-to-session callback bridge.
-`StoreCheckpointSink` and `ViewActivitySink` occupy about 906 production
-lines in `application.rs`. They translate checkpoint, metadata, piece,
-storage, tracker, peer, and diagnostic events into the existing store and
-view owners; they do not own the application lifecycle. Move them behind one
-or two private child modules while preserving their existing concrete sink
-interfaces and error behavior. Durable view-state construction is a related
-pure mapping seam but should move only if it produces a one-way dependency,
-not merely to increase the extracted line count.
-
-The approximately 6,581-line inline test module is independent evidence for
-the same boundary. It now contains distinct HTTP/HTTPS tracker fixtures,
-session-network/settings generations, DHT lifetime, command/view delivery,
-recheck and resume, selection-independent checking, file-priority lifecycle,
-managed removal, publication, and incoming-seeding families. A first gate can
-move those unchanged into `application/tests/` child modules with shared
-private support, preserving names and visibility. Session-network integration
-cases belong in a named application-test child because they deliberately
-exercise `ApplicationService`; they should not be rewritten as white-box tests
-of the network owner.
-
-This remains the strongest general standalone source-shape story, but Tactical
-`114` demonstrates the correct limit: pure admission moved to its own module,
-while the active map, coalesced maintenance task, joins, and side effects stayed
-with `ApplicationService`. Do not extract a second admission service around
-that already explicit boundary. Categorizing unchanged tests or extracting
-callback adapters can remain an independent later slice; neither may move
-store, torrent-runtime, network, or view ownership into those modules or
-combine removal, platform storage, and command dispatch into one broad rewrite.
-
-### 2. Session Store Schema And Domain Internals
+### 1. Session Store Schema And Domain Internals
 
 Keep `SessionStore` as the sole owner of its SQLite connection and the
 transactions on that connection. The private settings-persistence boundary
@@ -492,7 +465,7 @@ Those families may become private functions over `&Connection` or
 per-table objects, or a second database authority. The schema/migration slice
 is the most bounded starting point.
 
-### 3. Peer Stream Bootstrap Boundaries
+### 2. Peer Stream Bootstrap Boundaries
 
 Tactical `111` made two role-specific seams concrete. In `peer_socket.rs`,
 outgoing TCP connection, plain/MSE negotiation, bounded downgrade memory,
@@ -517,7 +490,7 @@ role boundaries without impeding family ownership or focused tests, so the
 candidate remains a navigation/cohesion story rather than a correctness
 prerequisite.
 
-### 4. Web Semantic Boundaries
+### 3. Web Semantic Boundaries
 
 The web candidates are independent and should not be bundled automatically.
 The strongest is `validation.ts`: 2,478 lines and 15 recent touches now place
@@ -543,7 +516,7 @@ measurement, resize, virtualization, and rendering. Only two of the last 200
 commits touched it; do not adopt a data grid or generic state framework merely
 to reduce the component.
 
-### 5. Selective Storage Geometry And Write-Side Internals
+### 4. Selective Storage Geometry And Write-Side Internals
 
 `SelectiveStorage` correctly remains the authority for selection routes,
 part-file state, verified state, materialization, and publication transitions.
@@ -577,7 +550,7 @@ checker owns fallback. Resumed download and completed-seed admission share the
 decision without a generic resume framework, persistence layer, filesystem
 trait, or second checker. No further extraction is selected from that result.
 
-### 6. Direct-Engine Discovery Compatibility Boundary
+### 5. Direct-Engine Discovery Compatibility Boundary
 
 The driver facade is now 6,453 physical lines including interspersed test
 support and received 25 touches in the current window. Its private
@@ -602,7 +575,7 @@ product decides the compatibility surface can change. Preserve public paths
 and do not make the session advertisement owner a dependency of the download
 driver.
 
-### 7. Android Diagnostic Isolation
+### 6. Android Diagnostic Isolation
 
 Tactical `157` resolves the repository-location question by graduating the
 complete maintained module to `clients/android`. Compose, SAF, foreground-
@@ -673,8 +646,8 @@ Tactical `114` is complete. Its first slice extracted only the current schema/
 newest migration and queue operations, then added a pure scheduler and a
 task-free engine session-resource authority. The application retained one
 lifecycle owner and active-generation map. That outcome resolves the immediate
-single-slot and resource-multiplier seams; it does not justify a follow-up
-admission service, store repository layer, or broad application test move.
+single-slot and resource-multiplier seams. Tactical 404 subsequently
+extracted the callback adapters and grouped the application tests.
 
 Tacticals `116` and `120` are complete. The latter used the common published-
 read, observation, root-health, and namespace seams to remove only the
@@ -690,14 +663,10 @@ post-Stage 3 human-review checkpoint as **Now**. Do not reopen artifact
 geometry, create a global recovery coordinator, or turn concrete path/SAF
 adapters into a general filesystem framework.
 
-If the feature queue is instead explicitly paused for one unrelated standalone
-structural tactical, application callback adapters plus categorized tests
-remain the strongest general story. Peer bootstrap is the strongest engine-
-specific story. DHT actor extraction is not promoted: its second family
-increased size but did not reveal a second owner. Web validation remains an
-independent lower-timed candidate; immutable storage geometry now belongs to
-Tactical `116` and should not be split into an overlapping standalone change.
-Do not combine these stories merely to amortize validation.
+The next application-side opportunity is to separate historical store
+internals when a migration gives the work a concrete boundary. Role-specific
+peer bootstrap remains the strongest engine-side candidate. Web validation
+has its own independently selectable boundary.
 
 ## Maintenance Contract
 
