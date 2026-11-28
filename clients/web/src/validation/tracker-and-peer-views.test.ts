@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 
+import schema from "../api/generated/v1.schema.json";
 import { peerBatch } from "../test-support/peer-view";
-import { ContractError, decodeUpdateBatch } from "../validation";
+import {
+  ContractError,
+  decodeApplicationServerFrame,
+  decodeUpdateBatch,
+} from "../validation";
+import { reduceUpdateBatch } from "../view-set-reducer";
 
 const TEST_TORRENT_ID = "t1-00000000000000000000000000000000";
 const OTHER_TORRENT_ID = "t1-11111111111111111111111111111111";
@@ -73,6 +79,73 @@ describe("swarm view validation", () => {
 });
 
 describe("tracker view validation", () => {
+  it.each(["snapshot", "patch"] as const)("validates transport security in a tracker %s", (kind) => {
+    for (const transport of schema.$defs.TrackerTransportView.enum) {
+      for (const security of schema.$defs.TrackerSecurityView.enum) {
+        const batch = trackerBatch();
+        const { snapshot, view_id } = batch.updates[0]!;
+        const [row] = snapshot.trackers;
+        const tracker = {
+          ...row,
+          transport,
+          security,
+          url: `${transport}://tracker.example/announce`,
+        };
+        const update = kind === "snapshot"
+          ? { type: kind, view_id, snapshot: { ...snapshot, trackers: [tracker] } }
+          : {
+              type: kind,
+              view_id,
+              patch: {
+                type: "trackers",
+                torrent_id: snapshot.torrent_id,
+                upsert: [tracker],
+                removed: [],
+              },
+            };
+        const decode = () =>
+          decodeUpdateBatch(JSON.stringify({ ...batch, updates: [update] }));
+        if ((transport === "https") === (security !== "unencrypted")) {
+          expect(decode().updates[0]).toMatchObject(update);
+        } else {
+          expect(decode).toThrow(/tracker transport and security are inconsistent/);
+        }
+      }
+    }
+  });
+
+  it("applies an authenticated HTTPS tracker patch received over WebSocket", () => {
+    const initial = trackerBatch();
+    const { snapshot, view_id } = initial.updates[0]!;
+    const tracker = snapshot.trackers[0]!;
+    tracker.url = "https://tracker.example/announce";
+    tracker.transport = "https";
+    tracker.security = "encrypted_unauthenticated";
+    const previous = reduceUpdateBatch(undefined, decodeUpdateBatch(JSON.stringify(initial)));
+
+    const frame = decodeApplicationServerFrame(JSON.stringify({
+      type: "view_batch",
+      stream_id: "stream-1",
+      batch: {
+        ...initial,
+        base_cursor: initial.cursor,
+        cursor: "2",
+        updates: [{
+          type: "patch",
+          view_id,
+          patch: {
+            type: "trackers",
+            torrent_id: snapshot.torrent_id,
+            upsert: [{ ...tracker, security: "encrypted_system_trust" }],
+            removed: [],
+          },
+        }],
+      },
+    }));
+    expect(frame.type === "view_batch" && reduceUpdateBatch(previous, frame.batch).views[view_id])
+      .toMatchObject({ trackers: [{ tracker_id: tracker.tracker_id, security: "encrypted_system_trust" }] });
+  });
+
   it("fills tracker timing an older host does not send with null", () => {
     // Desktop 0.3.0 and Android 1.0.28 predate these fields
     // (compat/captures, Tactical 359); absent there means unknown.

@@ -339,6 +339,55 @@ never deleted.
   their missing `server_now_millis`. Hosts released since report product
   and capabilities, so this is not a pattern for new features.
 
+## Auditing Host-To-Web Decoding
+
+Rust exports TypeScript declarations and JSON Schema from the host contract.
+The web validator generator turns that schema into Ajv validators for incoming
+messages and outgoing commands. Incoming validation also fills supported
+defaults and accepts additive object fields. The hand-written decoders then
+check byte and collection limits, relationships between fields, and row
+ownership. The view reducer checks cursors, epochs, and patch targets before
+updating the UI. A WebSocket decoding error fails its streams and closes the
+connection before the reducer sees the batch.
+
+The tracker HTTPS fix exposed a gap between the generated schema and the
+hand-written checks. The schema already included `encrypted_system_trust`.
+The hand-written tracker validator had a separate list that omitted it. The
+validator now ties its security classification to the generated enum with an
+exhaustive TypeScript record. Tests cover both snapshot and patch decoding,
+invalid transport and security pairings, and application of a WebSocket patch
+over an existing view.
+
+In the November 28, 2026 audit, matching direct string allowlists to schema
+properties identified five more checks that reject values the host can emit.
+For each candidate, a modified test fixture passed generated schema validation
+and failed the public decoder:
+
+- The DHT session and address-family lifecycle checks each reject `disabled`
+  and `suspended`.
+- Active peer disconnect and swarm last-failure checks each reject
+  `duplicate_peer_id` and `self_connection`.
+- The settings application check rejects `tracker_https_authentication_failed`.
+
+The audit covered direct `oneOf` calls with literal string arrays and
+identifiable schema fields. Numeric bounds, required or nullable fields,
+dynamic allowlists, and cross-field rules need separate coverage. Compare
+candidate values against the Rust producer to distinguish legal messages from
+schema-valid combinations the host cannot emit. Test a complete batch through
+the decoder and reducer for each confirmed case.
+
+All 21 current and archived view-set traces inspected in this audit contain
+only the torrent-list projection. Broaden Rust-produced fixtures to include
+tracker, peer, swarm, DHT, and settings failure states. Replay snapshots and
+patches with legal state transitions, and verify that they reach the reducer.
+Use generated structural checks for enum membership and typed exhaustive
+classifications where semantic validation needs to compare fields.
+
+The generated validator also added torrent-list defaults such as `lifetime`
+and `transfer_limits` to a tracker patch upsert during this audit. The current
+decoder accepted those extra keys. Audit normalization for each tagged branch
+and check the decoded object as well as the accept or reject result.
+
 ## Current Release Hold
 
 On November 21, 2026, desktop 0.3.1 followed Android 1.0.30 out of the

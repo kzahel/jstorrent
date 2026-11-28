@@ -1,4 +1,5 @@
 import { ContractError } from "../api/errors";
+import type { TrackerSecurityView } from "../api/generated/v1";
 import {
   MAX_U32,
   array,
@@ -16,6 +17,13 @@ import {
 } from "./primitives";
 
 export const MAX_SWARM_PEERS = 1_000;
+const TRACKER_SECURITY_IS_ENCRYPTED = {
+  unencrypted: false,
+  encrypted_system_trust: true,
+  encrypted_unauthenticated: true,
+} satisfies Record<TrackerSecurityView, boolean>;
+const TRACKER_SECURITY_MODES = Object.keys(TRACKER_SECURITY_IS_ENCRYPTED) as TrackerSecurityView[];
+
 const PEER_FLAGS = [
   "incoming",
   "encrypted",
@@ -43,14 +51,8 @@ export function validateTrackerView(value: unknown): void {
     throw new ContractError("tracker identity or redacted URL is invalid");
   }
   oneOf(tracker.transport, "tracker transport", ["udp", "http", "https"]);
-  oneOf(tracker.security, "tracker security", [
-    "unencrypted",
-    "encrypted_unauthenticated",
-  ]);
-  if (
-    (tracker.transport === "https") !==
-    (tracker.security === "encrypted_unauthenticated")
-  ) {
+  const security = oneOf(tracker.security, "tracker security", TRACKER_SECURITY_MODES);
+  if ((tracker.transport === "https") !== TRACKER_SECURITY_IS_ENCRYPTED[security]) {
     throw new ContractError("tracker transport and security are inconsistent");
   }
   oneOf(tracker.source, "tracker source", ["magnet", "metainfo"]);
