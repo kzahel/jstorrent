@@ -1,11 +1,9 @@
 {
   "name": "JSTorrent",
   "subtitle": "BitTorrent client for iOS",
-  "description": "JSTorrent is a full-featured BitTorrent client. Download torrents directly on your iPhone or iPad.",
-  "iconURL": "https://jstorrent.com/icons/ios-icon-512.png",
-  "headerURL": "https://jstorrent.com/images/ios-header.png",
+  "description": "Download and manage torrents directly on your iPhone or iPad.",
+  "iconURL": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/jstorrent-ios-icon.png",
   "website": "https://jstorrent.com",
-  "fediUsername": "jstorrent",
   "tintColor": "#4A90D9",
   "apps": [
     {
@@ -14,30 +12,54 @@
       "marketplaceID": "6760584856",
       "developerName": "Kyle Graehl",
       "subtitle": "BitTorrent downloads on iOS",
-      "localizedDescription": "JSTorrent is a full-featured BitTorrent client for iOS. Download torrents with magnet links, .torrent files, DHT, PEX, tracker support, and more. Features a native SwiftUI interface with torrent search via the Internet Archive.",
-      "iconURL": "https://jstorrent.com/icons/ios-icon-512.png",
+      "iconURL": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/jstorrent-ios-icon.png",
       "category": "utilities",
-      "screenshots": [
-        "https://jstorrent.com/images/ios-screenshot-1.png",
-        "https://jstorrent.com/images/ios-screenshot-2.png",
-        "https://jstorrent.com/images/ios-screenshot-3.png"
-      ],
+      "localizedDescription": "Add magnet links and torrent files, pick what to download, and open completed files on your device.",
       "versions": [
         {
-          "version": "1.0.7",
-          "buildVersion": "9",
-          "date": "2026-04-01T11:30:07Z",
-          "localizedDescription": "### Changed - Fix CI: repurpose versions in any non-terminal state (cancel active submissions first)",
-          "downloadURL": "https://github.com/kzahel/jstorrent-typescript/releases/download/ios-v1.0.7/adp.tar.gz",
-          "size": 0,
-          "minOSVersion": "16.0"
+          "version": "1.0.9",
+          "buildVersion": "11",
+          "date": "2026-11-26T18:13:12+00:00",
+          "localizedDescription": "JSTorrent’s native iOS app now uses the Rust engine.",
+          "downloadURL": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/manifest.json",
+          "size": 9761884,
+          "minOSVersion": "16.0",
+          "assetURLs": {
+            "manifest": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/manifest.json",
+            "signature": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/signature",
+            "35aec9bd-2e95-36de-b78a-13537a030a82": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/35aec9bd-2e95-36de-b78a-13537a030a82.ipa",
+            "6d97e861-038e-3be1-b18e-d03ed7129eb7": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/6d97e861-038e-3be1-b18e-d03ed7129eb7.ipa",
+            "785d58d8-bcd9-32e8-8196-b506428407d4": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/785d58d8-bcd9-32e8-8196-b506428407d4.ipa",
+            "a693e114-1468-34b1-97a2-2bafab820c34": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/a693e114-1468-34b1-97a2-2bafab820c34.ipa",
+            "a9e9e5ba-e528-3373-82bf-79054871f888": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/a9e9e5ba-e528-3373-82bf-79054871f888.ipa",
+            "b3af488d-d55e-3ec1-8062-12d02ec0eed0": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/b3af488d-d55e-3ec1-8062-12d02ec0eed0.ipa",
+            "13247856-173f-3c1d-a27b-da6730a00ffc": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/13247856-173f-3c1d-a27b-da6730a00ffc.ipa",
+            "233aa092-0c80-3058-b923-78a0ce4dc741": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/233aa092-0c80-3058-b923-78a0ce4dc741.ipa",
+            "2dc86967-1fe7-30e4-a75c-8e951e1a7c09": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/2dc86967-1fe7-30e4-a75c-8e951e1a7c09.ipa",
+            "3237909f-1ad0-36e1-a480-832cdc12ddff": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/3237909f-1ad0-36e1-a480-832cdc12ddff.ipa",
+            "38ece793-dbdf-33a0-bdf2-e1a78193de06": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/38ece793-dbdf-33a0-bdf2-e1a78193de06.ipa",
+            "50043d14-dbd0-3c56-a1ed-9ed116b0862d": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/50043d14-dbd0-3c56-a1ed-9ed116b0862d.ipa",
+            "56d8dedb-2fea-312b-b5ce-2533c8832f0c": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/56d8dedb-2fea-312b-b5ce-2533c8832f0c.ipa",
+            "5bda9c05-ddc6-3458-8cdd-6501915e0b9e": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/5bda9c05-ddc6-3458-8cdd-6501915e0b9e.ipa",
+            "5dc2f096-dba8-3b85-b4ff-71b73817f445": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/5dc2f096-dba8-3b85-b4ff-71b73817f445.ipa",
+            "62dc25f1-9864-3026-9b22-4d6dae257695": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/62dc25f1-9864-3026-9b22-4d6dae257695.ipa",
+            "93ee1093-2cc4-3044-8f31-d2076c2beb47": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/93ee1093-2cc4-3044-8f31-d2076c2beb47.ipa",
+            "a5cc1758-3377-39a3-9aab-8247b84a4a44": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/a5cc1758-3377-39a3-9aab-8247b84a4a44.ipa",
+            "cf651080-bc35-32c4-bb6b-cda8d6c9a43a": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/cf651080-bc35-32c4-bb6b-cda8d6c9a43a.ipa",
+            "d90e9f4a-97d1-34f2-bf26-d6061a383ce3": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/d90e9f4a-97d1-34f2-bf26-d6061a383ce3.ipa",
+            "e551a92b-c9b7-3e2d-b312-02c01bad5846": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/e551a92b-c9b7-3e2d-b312-02c01bad5846.ipa",
+            "f39e194c-b7bf-3b1d-bb18-78069ea75e3c": "https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/f39e194c-b7bf-3b1d-bb18-78069ea75e3c.ipa"
+          }
         }
       ],
       "appPermissions": {
         "entitlements": [],
-        "privacy": {}
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "JSTorrent connects directly to peers on your local network."
+        }
       }
     }
   ],
-  "news": []
+  "news": [],
+  "fediUsername": "jstorrent"
 }

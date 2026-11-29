@@ -47,6 +47,15 @@ staged source on a physical iPhone. Promote only after the required upgrade
 and package evidence. Confirm the canonical site's source advertises the
 tested build and serves immutable package bytes after deployment.
 
+For 1.0.9 build 11, the maintainer authorized promotion before physical-device
+qualification. The Mac reports the iPhone unavailable. The original feed
+advertised a tarball in place of a PAL manifest, and no legacy PAL install has
+been confirmed. The EU install report was requested and remains pending.
+Manual sideloads are possible. The Rust client opens its own database and has
+no TypeScript torrent-list importer. Use the staged package verifier and
+normal website deployment, with the existing physical-test workflow input
+kept accurate for later releases.
+
 ## Evidence
 
 - App Store Connect reports TypeScript 1.0.7 build 9 as
@@ -115,5 +124,11 @@ tested build and serves immutable package bytes after deployment.
   the selected workflow ref so a staging repair can retain the app tag.
 - [Staging run 46302501801](https://github.com/kzahel/jstorrent/actions/runs/46302501801)
   published the [1.0.9 build 11 test source](https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/altstore-source.json)
-  and verified its package assets against the receipt. The canonical feed
-  still advertises 1.0.7. Physical install, upgrade and data checks remain open.
+  and verified its package assets against the receipt. At staging, the
+  canonical feed still advertised 1.0.7.
+- At promotion, App Store Connect still marked build 11 valid and ready for
+  distribution under Notarization. The verifier fetched the staged receipt
+  and checked all 26 files, totaling 182,436,282 bytes, against the release
+  inventory. The generated canonical feed retains the existing bundle ID,
+  marketplace ID, and discovery name. Physical install and upgrade checks
+  remain open.
