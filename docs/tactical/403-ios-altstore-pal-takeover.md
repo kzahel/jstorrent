@@ -1,6 +1,6 @@
 # 403 — iOS AltStore PAL release takeover
 
-Status: In progress, 2026-11-26.
+Status: 1.0.9 build 11 live on the canonical feed. Physical verification open.
 
 ## Scope
 
@@ -132,3 +132,8 @@ kept accurate for later releases.
   inventory. The generated canonical feed retains the existing bundle ID,
   marketplace ID, and discovery name. Physical install and upgrade checks
   remain open.
+- [Website deployment 46305484527](https://github.com/kzahel/jstorrent/actions/runs/46305484527)
+  deployed promotion commit `9a753141`. The live source matches the committed
+  JSON byte for byte and reports 1.0.9 build 11. The live manifest and signature
+  URLs return bytes matching the staged receipt. Website provenance reports
+  the promotion commit and desktop version 0.3.12.
