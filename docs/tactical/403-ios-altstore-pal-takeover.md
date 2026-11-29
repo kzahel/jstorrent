@@ -105,3 +105,11 @@ tested build and serves immutable package bytes after deployment.
   succeeded. App Store Connect reports 1.0.9 build 11 as `WAITING_FOR_REVIEW`
   with `NOTARIZATION`. CI can wait for the package and publish the verified
   test source from the selected tag after Apple accepts the build.
+- On November 29 Apple confirmed that 1.0.9 build 11 passed notarization and
+  reached `READY_FOR_DISTRIBUTION` with a generated package. The earlier
+  staging poll stopped on an Apple request timeout before approval. The
+  [post-approval run](https://github.com/kzahel/jstorrent/actions/runs/46302218445)
+  prepared the package but got a GitHub 403 creating a draft with an explicit
+  target SHA. For the existing release tag, send `--verify-tag` without a
+  target and read the icon from the tagged commit. Run the staging tool from
+  the selected workflow ref so a staging repair can retain the app tag.

@@ -29,6 +29,7 @@ MAX_FILES = 150
 SOURCE_NAME = 'altstore-source.json'
 RECEIPT_NAME = 'ios-pal-receipt.json'
 ICON_NAME = 'jstorrent-ios-icon.png'
+ICON_PATH = 'clients/ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png'
 
 
 def require(condition, message):
@@ -280,10 +281,10 @@ def stage_release(version, directory, commit):
                                '--json', 'isDraft,isPrerelease,assets'], capture_output=True, text=True)
     if existing.returncode:
         require('release not found' in existing.stderr.lower(), 'GitHub could not look up the staged release')
-        require_tag = [] if version == '1.0.7' else ['--verify-tag']
+        tag_options = ['--target', commit] if version == '1.0.7' else ['--verify-tag']
         notes = ('Archived TypeScript build 9 for physical upgrade testing.' if version == '1.0.7' else
                  f'Staged AltStore PAL build from `{commit}`.')
-        gh('release', 'create', tag, *require_tag, '--target', commit, '--draft', '--prerelease', '--latest=false',
+        gh('release', 'create', tag, *tag_options, '--draft', '--prerelease', '--latest=false',
            '--title', f'JSTorrent iOS {version} PAL test', '--notes', notes)
         assets = []
         draft = True
@@ -326,7 +327,9 @@ def main():
         with tempfile.TemporaryDirectory() as temporary:
             archive = Path(temporary) / 'package'
             fetch_package(args.package_id, archive)
-            icon = Path(__file__).resolve().parents[1] / 'App/Assets.xcassets/AppIcon.appiconset/AppIcon.png'
+            icon = Path(temporary) / ICON_NAME
+            with icon.open('wb') as output:
+                subprocess.run(['git', 'show', f'{args.commit}:{ICON_PATH}'], stdout=output, check=True)
             date = subprocess.check_output(['git', 'show', '-s', '--format=%cI', args.commit], text=True).strip()
             published_date = ('2026-04-01T11:30:07Z' if args.version == '1.0.7' else
                               datetime.datetime.fromisoformat(date).astimezone(datetime.timezone.utc).isoformat())

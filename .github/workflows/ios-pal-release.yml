@@ -181,7 +181,6 @@ jobs:
           PACKAGE_ID: ${{ steps.apple.outputs.package_id }}
           RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
         run: |
-          git switch --detach "$RELEASE_COMMIT"
           python3 clients/ios/scripts/pal-package.py stage "$IOS_VERSION" "$IOS_BUILD" "$RELEASE_COMMIT" \
             "$RUNNER_TEMP/pal-assets" --package-id "$PACKAGE_ID" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 clients/ios/scripts/pal-package.py verify "$IOS_VERSION" "$IOS_BUILD" "$RELEASE_COMMIT" \
