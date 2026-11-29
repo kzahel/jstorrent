@@ -2064,9 +2064,9 @@ disposition of current JSTorrent Android features.
   supplies provisional buildable artwork; final App Store icon, display copy,
   screenshots, privacy manifest review, support/privacy links, and localization
   review remain open.
-- [ ] **IOS-004 — Qualify hosted signing, upload and notarization.** The local
-  signed export is verified. Complete the hosted upload and alternative
-  marketplace processing using the [PAL workflow](../development/ios-altstore-pal.md).
+- [x] **IOS-004 — Qualify hosted signing, upload and notarization.** Hosted
+  signing and Apple notarization passed for 1.0.9 build 11. The PAL workflow
+  published and verified its staged package. See [Tactical 403](../tactical/403-ios-altstore-pal-takeover.md).
 - [ ] **IOS-005 — Prove PAL install and upgrade.** Install the recovered
   TypeScript release through the staged source on a physical device, then
   qualify the Rust update with downloaded files and legacy library state

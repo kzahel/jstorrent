@@ -113,3 +113,7 @@ tested build and serves immutable package bytes after deployment.
   target SHA. For the existing release tag, send `--verify-tag` without a
   target and read the icon from the tagged commit. Run the staging tool from
   the selected workflow ref so a staging repair can retain the app tag.
+- [Staging run 46302501801](https://github.com/kzahel/jstorrent/actions/runs/46302501801)
+  published the [1.0.9 build 11 test source](https://github.com/kzahel/jstorrent/releases/download/ios-v1.0.9/altstore-source.json)
+  and verified its package assets against the receipt. The canonical feed
+  still advertises 1.0.7. Physical install, upgrade and data checks remain open.
