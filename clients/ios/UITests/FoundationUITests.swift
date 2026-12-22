@@ -25,7 +25,11 @@ final class ProductSurfaceUITests: XCTestCase {
         dismissAddThenOpenSettings(app)
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["choose-download-folder"].exists)
-        XCTAssertTrue(app.descendants(matching: .any)["storage-root-ios-documents"].exists)
+        scrollToSettingsElement(
+            app.descendants(matching: .any)["storage-root-ios-documents"].firstMatch,
+            in: app,
+            requireHittable: false
+        )
         XCTAssertFalse(app.switches["Prevent sleep while downloading"].exists)
     }
 
@@ -139,24 +143,6 @@ final class LocalizationUITests: XCTestCase {
         scrollToSettingsElement(app.switches["background-notifications"], in: app)
     }
 
-    private func scrollToSettingsElement(
-        _ element: XCUIElement,
-        in app: XCUIApplication,
-        requireHittable: Bool = true,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) {
-        // SwiftUI Form materializes lower rows as they scroll into view.
-        // Added sections and expanded text can move these below the fold.
-        for _ in 0..<12 {
-            if element.exists && (!requireHittable || element.isHittable) { return }
-            app.swipeUp()
-        }
-        XCTAssertTrue(
-            element.exists && (!requireHittable || element.isHittable), file: file, line: line
-        )
-    }
-
     private func launchExpandedPseudoLocale() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments += [
@@ -188,6 +174,24 @@ final class LocalizationUITests: XCTestCase {
 }
 
 private extension XCTestCase {
+    func scrollToSettingsElement(
+        _ element: XCUIElement,
+        in app: XCUIApplication,
+        requireHittable: Bool = true,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        // SwiftUI Form materializes lower rows as they scroll into view.
+        // Added sections and expanded text can move these below the fold.
+        for _ in 0..<12 {
+            if element.exists && (!requireHittable || element.isHittable) { return }
+            app.swipeUp()
+        }
+        XCTAssertTrue(
+            element.exists && (!requireHittable || element.isHittable), file: file, line: line
+        )
+    }
+
     func dismissAddThenOpenSettings(_ app: XCUIApplication) {
         let addSheet = app.descendants(matching: .any)["add-torrent-sheet"].firstMatch
         app.navigationBars.buttons.firstMatch.tap()
