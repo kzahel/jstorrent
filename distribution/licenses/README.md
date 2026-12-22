@@ -96,3 +96,30 @@ Both complete archives retain those unmodified texts and original headers in
 the corresponding-source carrier; existing packaged notices remain required.
 No third-party source is copied into application source files, and no license
 exception or release gate is waived.
+
+## December 22 web security update sources
+
+Tactical 395's December repair moves Vite, ws and parse5 to patched releases.
+Every web package whose locked identity changed has an exact distribution and
+preferred-source record in `distribution/appimage-source-inputs.json`.
+
+| Package | License | Preferred source |
+| --- | --- | --- |
+| vite 8.1.7 | MIT | [Vite at c9641f8f](https://github.com/vitejs/vite/tree/c9641f8f0faf8a848a7ebad8e61fd6922ec1aebd) |
+| rolldown 1.1.8 and its 15 platform bindings | MIT | [Rolldown at 7b3948a5](https://github.com/rolldown/rolldown/tree/7b3948a52a23d193513b81cf535a8d8c409827aa) |
+| ws 8.23.4 | MIT | [ws at ad13b491](https://github.com/websockets/ws/tree/ad13b491cb21315e96a720087003322b59da0ccd) |
+| parse5 8.1.1 | MIT | [parse5 at 8eea6165](https://github.com/inikulin/parse5/tree/8eea616557e806822fea140df955f269fb0c51a1) |
+| entities 9.0.0 | BSD-2-Clause | [entities at a007e725](https://github.com/fb55/entities/tree/a007e7256d47924f43389e3eaf66d2825f6773ef) |
+| @emnapi/core and runtime 1.11.1 | MIT | [emnapi at 6c3668c9](https://github.com/toyobayashi/emnapi/tree/6c3668c9afbfa96cf030a74705f1ff7868d332bd) |
+| @emnapi/wasi-threads 1.2.2 | MIT | [emnapi at e4a7825f](https://github.com/toyobayashi/emnapi/tree/e4a7825f1f30bfefffcb8ddc480f311138631144) |
+| @napi-rs/wasm-runtime 1.1.6 | MIT | [napi-rs at b77119e7](https://github.com/napi-rs/napi-rs/tree/b77119e711704cc453949e056b45a4996ea0386c) |
+| @tybys/wasm-util 0.10.5 | MIT | [wasm-util at 01b49676](https://github.com/toyobayashi/wasm-util/tree/01b49676e5f3827ea9334e58d73227c60430469e) |
+
+Each npm artifact matches the lockfile's SHA-512 integrity, and its declared
+license matches the lockfile. Packaged license texts are identical to the
+preferred source's; the Rolldown bindings and napi-rs wasm-runtime package no
+license file, so their preferred archives supply it. Commits come from npm
+`gitHead`, which agrees with the release tag wherever one was checked. Vite and
+Rolldown omit `gitHead`; their npm provenance statements name the same commits,
+without independent Sigstore verification. parse5 publishes neither, so its
+commit is the `v8.1.1` tag, whose package version matches.

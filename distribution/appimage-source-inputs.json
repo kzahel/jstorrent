@@ -165,6 +165,256 @@
         "commit": "2115efb9e270e73ad1d3472dfe0e0c7b8c6abcd4",
         "sha256": "707690a760099b320afddcb57d6d374420559fbd1c5314e394afcaec62267605"
       }
+    },
+    "@emnapi/core@1.11.1": {
+      "distribution": "https://registry.npmjs.org/@emnapi/core/-/core-1.11.1.tgz",
+      "integrity": "sha512-RSvbQmHzdKzNsLYa/wHrbc3KN4sYLKAdPZxqiM2HATqv/SBk2/ENSHpvXGaLOMcsAyz0poEGqkmmKYG3OWiJEQ==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/toyobayashi/emnapi/tar.gz/6c3668c9afbfa96cf030a74705f1ff7868d332bd",
+        "commit": "6c3668c9afbfa96cf030a74705f1ff7868d332bd",
+        "sha256": "8ae3d4d8f4b0194d3cf6eab5fbd76e0b809e992377d599c6f098cb2251cb58de"
+      }
+    },
+    "@emnapi/runtime@1.11.1": {
+      "distribution": "https://registry.npmjs.org/@emnapi/runtime/-/runtime-1.11.1.tgz",
+      "integrity": "sha512-vgj7R3y3Wgx24IQaGPA/R6YFXLHVMOZ0uVEyIQPaWs+rd1AzfEMXlAC22FYwO1XkKR6NPsq7mUandH8oIRdZFw==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/toyobayashi/emnapi/tar.gz/6c3668c9afbfa96cf030a74705f1ff7868d332bd",
+        "commit": "6c3668c9afbfa96cf030a74705f1ff7868d332bd",
+        "sha256": "8ae3d4d8f4b0194d3cf6eab5fbd76e0b809e992377d599c6f098cb2251cb58de"
+      }
+    },
+    "@emnapi/wasi-threads@1.2.2": {
+      "distribution": "https://registry.npmjs.org/@emnapi/wasi-threads/-/wasi-threads-1.2.2.tgz",
+      "integrity": "sha512-c95qOXkHdydNKhscBTebqEC1CVAZpyqOfVfBzQ1qgzyl3gfeldUjIggDbIZgDKsHLgnsM+igH7TJ/eAasaVuMA==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/toyobayashi/emnapi/tar.gz/e4a7825f1f30bfefffcb8ddc480f311138631144",
+        "commit": "e4a7825f1f30bfefffcb8ddc480f311138631144",
+        "sha256": "9dbd108daf5f1b8e8a658d727b40e5970d8032e48af624fb36f57a509d0aff5e"
+      }
+    },
+    "@napi-rs/wasm-runtime@1.1.6": {
+      "distribution": "https://registry.npmjs.org/@napi-rs/wasm-runtime/-/wasm-runtime-1.1.6.tgz",
+      "integrity": "sha512-ZLv/JdUfkvOy9eCnnBaGfiO+XimbjebAeO+MRQqD/B+FR1tnRN0tpKSJHRbE8sFfS6aqsXZ67TQjfwfsxULVbg==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/napi-rs/napi-rs/tar.gz/b77119e711704cc453949e056b45a4996ea0386c",
+        "commit": "b77119e711704cc453949e056b45a4996ea0386c",
+        "sha256": "5aa9d51f8ba26cfd69d693b1b9177b5979c4bd3ad7cd7b69e170e23a20bf80db"
+      }
+    },
+    "@rolldown/binding-android-arm64@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-android-arm64/-/binding-android-arm64-1.1.8.tgz",
+      "integrity": "sha512-yBy+BGoNYRh7qdsPTT8fj9nSrwEB/2LkIY9s0s9/PCsTNbrmJi0G0jS3PKJQ5NEbjnjbzkHqT7SN1ubuAykZ9w==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-darwin-arm64@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-darwin-arm64/-/binding-darwin-arm64-1.1.8.tgz",
+      "integrity": "sha512-U/K7P+QWIVDhPKZwky0hZU3tSDZ8CW9BQp96ebyc8A9R5WumAgJxnNAm/85HmYNBmdoCpliRrL90nk61lBE/UQ==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-darwin-x64@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-darwin-x64/-/binding-darwin-x64-1.1.8.tgz",
+      "integrity": "sha512-JBU0CYfyaKsTCJeTGVutZIY97nK+NqOXV534xiSiJI4Q60ZbxY8ouSb108pK9VRZXgIRg2g06dj5l8dHMXCtuw==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-freebsd-x64@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-freebsd-x64/-/binding-freebsd-x64-1.1.8.tgz",
+      "integrity": "sha512-pZGUfncYS01m4QVGsZn686UDTAVvG+McN/l7y6NXYU7o1AG+yelH0aQmwD2ahNT7fJUQ9OOLNxKI4AUXTV+stw==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-linux-arm-gnueabihf@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-linux-arm-gnueabihf/-/binding-linux-arm-gnueabihf-1.1.8.tgz",
+      "integrity": "sha512-VXquzD6435ouqkDS6WaB5pMfMKNR6X/hW5d5VcImYrPKU26QGo8pa27+WBpT+qVCxLLOuNekevcIClz4fFY/Qg==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-linux-arm64-gnu@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-linux-arm64-gnu/-/binding-linux-arm64-gnu-1.1.8.tgz",
+      "integrity": "sha512-vv/iS1diZtqRuezB1SX01YOhn7zoR1So38V6JlpzSaPi84vkBTuNj9fOwo8PlEYewLu2UnSYfGJTWt82wE2zkQ==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-linux-arm64-musl@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-linux-arm64-musl/-/binding-linux-arm64-musl-1.1.8.tgz",
+      "integrity": "sha512-aZnX74L/zcKgZ4LwoAfRLkysIBzU2bpNszR7y8UCkABiTlaUsAM90NAfsV/Wn6kDU9TwMWQsxiqDL7q4pzVv4Q==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-linux-ppc64-gnu@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-linux-ppc64-gnu/-/binding-linux-ppc64-gnu-1.1.8.tgz",
+      "integrity": "sha512-jv4AgWy8oNcXF4bqjlgpSB4mPzbitcA9DYusT3HKXRli/5+W2uBQCMrcC9v6IvyFgOTIcbck2gklp74wnogGYA==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-linux-s390x-gnu@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-linux-s390x-gnu/-/binding-linux-s390x-gnu-1.1.8.tgz",
+      "integrity": "sha512-xsB9p1k2D7WBPInrjl2SrDbJcOA9OK58JRarNxy0EW7Eir2NFkpt/CqB0TSl5hOhZbMbaOz27F0MGFh8vnY8Lw==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-linux-x64-gnu@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-linux-x64-gnu/-/binding-linux-x64-gnu-1.1.8.tgz",
+      "integrity": "sha512-TDdWNZPFqSwp103hVxTWQZi6iwOrwB+BJzw+Xsc0DjKrRI7HSfc2CxhafZi0cSa3Xb+Dkf88rvPaeRWgkvY8rA==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-linux-x64-musl@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-linux-x64-musl/-/binding-linux-x64-musl-1.1.8.tgz",
+      "integrity": "sha512-eh4qd+nhy+hBVGb/g+1c8iXMny985/kpyp5bcwfCiHd+G6+pbZAHhWfP7bDSQfe8rbKkU1BDAAu/yc3tSqKv+A==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-openharmony-arm64@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-openharmony-arm64/-/binding-openharmony-arm64-1.1.8.tgz",
+      "integrity": "sha512-Krg6+XkBZYLQLhTMwM9nLVCoawzwOBqsMP0ID2GsFMjmFCFg/lot8bUP1Dsup8hAfSPzbEekupVtAW3mJ1mydA==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-wasm32-wasi@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-wasm32-wasi/-/binding-wasm32-wasi-1.1.8.tgz",
+      "integrity": "sha512-e9eQU3d7fcxLVgChl2ptJsPqBg+4R46n8u8PNm5iovRGFyEfsZdSpyHoVzwGr6pqJzByzgkh/PgQXYHriPr6Eg==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-win32-arm64-msvc@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-win32-arm64-msvc/-/binding-win32-arm64-msvc-1.1.8.tgz",
+      "integrity": "sha512-s+I5YiLU2lUp4lw4WLPDjImKWRlGDhOZoXiNsDHyjXOJrt4X9NZGGP6cCC8Cu+DxSd4j0L6m1mImtr5qlGDx/g==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@rolldown/binding-win32-x64-msvc@1.1.8": {
+      "distribution": "https://registry.npmjs.org/@rolldown/binding-win32-x64-msvc/-/binding-win32-x64-msvc-1.1.8.tgz",
+      "integrity": "sha512-nOq87ZXHflxsdEWeNTkD3KjqV5+QxvM/nRYyZlbnlpkxdlUvnifC+oM2hVxQ02SFztT7ReqoqMyvcM4T9T/BQg==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "@tybys/wasm-util@0.10.5": {
+      "distribution": "https://registry.npmjs.org/@tybys/wasm-util/-/wasm-util-0.10.5.tgz",
+      "integrity": "sha512-dOGOPxlaNV+G046mZzN+9C0dAcQZeSKcXiVaM0TYy/LM4ttTmgSBDxYfovcYI8Em3+eAbiAYpvWLOv8+ZVRJKA==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/toyobayashi/wasm-util/tar.gz/01b49676e5f3827ea9334e58d73227c60430469e",
+        "commit": "01b49676e5f3827ea9334e58d73227c60430469e",
+        "sha256": "170bb02a58ef68f19a5d8210479959e6126d953189663280fa1da3debed00e2d"
+      }
+    },
+    "entities@9.0.0": {
+      "distribution": "https://registry.npmjs.org/entities/-/entities-9.0.0.tgz",
+      "integrity": "sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg==",
+      "license": "BSD-2-Clause",
+      "preferred": {
+        "url": "https://codeload.github.com/fb55/entities/tar.gz/a007e7256d47924f43389e3eaf66d2825f6773ef",
+        "commit": "a007e7256d47924f43389e3eaf66d2825f6773ef",
+        "sha256": "c5a7f8f69cc3fda1f0a0b42fa081c6438bc36bc82dede3cd8763e88b76a2569e"
+      }
+    },
+    "parse5@8.1.1": {
+      "distribution": "https://registry.npmjs.org/parse5/-/parse5-8.1.1.tgz",
+      "integrity": "sha512-EcR/6WDcU7b2N3vQSxKALCk9lXGtUMQxXio008OEMBE0kavu/7JLfBEeFPzi43nMqVDSbEn3QCK+BMCc9zO//w==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/inikulin/parse5/tar.gz/8eea616557e806822fea140df955f269fb0c51a1",
+        "commit": "8eea616557e806822fea140df955f269fb0c51a1",
+        "sha256": "fdc53f5648a87a489a2e65f6988157e8c944b253c2be014527ab2a2255dcaabf"
+      }
+    },
+    "rolldown@1.1.8": {
+      "distribution": "https://registry.npmjs.org/rolldown/-/rolldown-1.1.8.tgz",
+      "integrity": "sha512-YvKOji41VFBeXSo2yPDwZDI+0k4MY6zpRDDHjVdfeiVJB2KvOfGuXAKlLtrS2cgMNd9kCBxM9Z+gmuc0H84UOw==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/rolldown/rolldown/tar.gz/7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "commit": "7b3948a52a23d193513b81cf535a8d8c409827aa",
+        "sha256": "2bd5511a4b46266766811e5531bed515e8d70ed0d3d0b2525dc7d55495718de2"
+      }
+    },
+    "vite@8.1.7": {
+      "distribution": "https://registry.npmjs.org/vite/-/vite-8.1.7.tgz",
+      "integrity": "sha512-VUfShUOzJPHXz1o6YpAy92kkbuke3SWfEnHzFKg6oIc+tfXHgSiIz36RhKR4UP0FvJaY8Ku/NPFjMRodAccWWg==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/vitejs/vite/tar.gz/c9641f8f0faf8a848a7ebad8e61fd6922ec1aebd",
+        "commit": "c9641f8f0faf8a848a7ebad8e61fd6922ec1aebd",
+        "sha256": "01ea246c788e79531fe03f4ec4782eb619517375ac9e492590f14b82a184a602"
+      }
+    },
+    "ws@8.23.4": {
+      "distribution": "https://registry.npmjs.org/ws/-/ws-8.23.4.tgz",
+      "integrity": "sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==",
+      "license": "MIT",
+      "preferred": {
+        "url": "https://codeload.github.com/websockets/ws/tar.gz/ad13b491cb21315e96a720087003322b59da0ccd",
+        "commit": "ad13b491cb21315e96a720087003322b59da0ccd",
+        "sha256": "ccd26e0be482ff6e9af327e0cf82db9f901838c4eaa4896d1bd2a3ed0e12c5f8"
+      }
     }
   },
   "additionalNativeSources": {

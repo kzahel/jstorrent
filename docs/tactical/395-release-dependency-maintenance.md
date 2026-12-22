@@ -119,3 +119,35 @@ also pass. The subsequent records-only clarification changes no runtime source
 or dependency resolution; fresh strict Cargo/npm review and distribution guards
 pass locally, and its automatic CI rerun is tracked independently by GitHub.
 No Latest or Stable release is published by this maintenance pass.
+
+## December 22 advisory repair
+
+The daily advisory review has failed since new findings arrived in December.
+It stops at the first failing gate, the iOS probe, so later failures were
+hidden. This repair changes locked dependencies only:
+
+- Both Cargo lockfiles: serde_json 1.0.157 for
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649),
+  [0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and
+  [0659](https://rustsec.org/advisories/RUSTSEC-2026-0659); serde 1.0.230 and
+  pin-project-lite 0.2.19 replace yanked versions.
+- Workspace: ecdsa 0.17.1 replaces the yanked 0.17.0 and requires
+  elliptic-curve 0.14.3. The security fix concerns P-521 digest conversion.
+  JSTorrent uses P-256, where the full 32-byte digest is still used; the
+  existing old-key/signature fixture covers that encoding.
+- Web: Vite 8.1.7, ws 8.23.4 and parse5 8.1.1. Vite 8.1.7 is upstream's
+  backport to the current line, preferred here over the 8.4 line because every
+  changed web package also needs a reviewed AppImage source record.
+- Website: semver 6.3.2/7.8.6, and an npm override to css-what 8.1.0. The
+  latest svgo 4.1.0 still requires css-what 7, which has no patched release.
+  css-what 8 is ESM-only, as are svgo and css-select. Remove the override when
+  Astro's svgo accepts css-what 8.1 or later.
+
+The warning inventory and its February 14 expiry are unchanged.
+
+Local validation: warning-denying workspace Clippy, all 1,795 workspace tests
+(20 existing ignores), five-target notices, web typecheck, 935 unit tests and
+build, and website tests, check and build pass. Every changed web package has
+a source record when compared with the retained 0.3.1 source carrier. svgo
+output for the repository's SVGs and a selector-heavy sample is identical with
+css-what 7.0.0 and 8.1.0.

@@ -56,9 +56,9 @@
     "ajv": "8.20.0",
     "jsdom": "29.1.1",
     "typescript": "7.0.2",
-    "vite": "8.1.6",
+    "vite": "8.1.7",
     "vitest": "4.1.12",
-    "ws": "8.21.1"
+    "ws": "8.23.4"
   },
   "overrides": {
     "mediabunny": "git+https://github.com/kzahel/mediabunny.git#cd3cd2beb9c122dfa6fa89edbd7a73f2fa9df7a0"
