@@ -15,11 +15,12 @@ from native_notices import sha
 
 ROOT = Path(__file__).resolve().parents[1]
 # Upstream release revision 536b068787179ea901964bd7dabc7bf61e4941c3.
-# Reviewed monthly rebuild: actions/runs/36815339264 (2026-10-01).
+# Reviewed scheduled rebuild: actions/runs/46669275166 (2026-12-01), embedding
+# appimagetool 11d54c9 (AppImage/appimagetool actions/runs/42139246819).
 # The continuous URL may move; the digest must be reviewed before updating.
 PLUGINS = {
-    'x86_64': '49d6a17160675a6bd1781699aae6bdf7692d98552e02a3671d2183d10547842e',
-    'aarch64': '518f4b49a561c157b23fd1ba4e857b8fa2271a038ac711bdedab6f018acbe7e5',
+    'x86_64': '31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098',
+    'aarch64': '158b3310cc30fbebd934accc0d14a4975125882ad45a52623b7d8bccb0be7d7d',
 }
 
 

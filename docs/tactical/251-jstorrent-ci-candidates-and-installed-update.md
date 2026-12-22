@@ -217,6 +217,34 @@ signer remains the wrong canary root. APK SHA-256:
 AAB SHA-256:
 `40ae747e3b75ecf9635ba284b29f36e2a81b6fa5e8f1d8548f48d3b3ffb08bc2`.
 
+### December 1 Output-Plugin Rebuild
+
+Upstream replaced both continuous plugin assets again on 2026-12-01, so Linux
+bundles stop at the same SHA-256 gate. The new release bytes equal the
+artifacts of upstream's scheduled
+[build 46669275166](https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/actions/runs/46669275166)
+at the unchanged plugin revision `536b068787179ea901964bd7dabc7bf61e4941c3`;
+the build log still uses linuxdeploy `07333c6`. Unlike October, this is not
+only a rebuild: embedded appimagetool moves from `8c8c91f` to `11d54c9`. Its
+extracted tree is identical to appimagetool's own release, whose bytes equal
+[build 42139246819](https://github.com/AppImage/appimagetool/actions/runs/42139246819).
+
+The 18-commit appimagetool
+[comparison](https://github.com/AppImage/appimagetool/compare/8c8c91f...11d54c9)
+changes logging, ELF byte-order handling, `.DirIcon` handling and an optional
+`APPIMAGETOOL_RUNTIME_FILE` runtime path, and adds an AppDir mode check. That
+check stops packaging when AppRun, the root desktop file, its icon or
+`.DirIcon` is not world-readable (and executable where the owner can execute);
+other modes only warn. It adds no download endpoint. The build scripts are
+unchanged and still produce mksquashfs 4.6.1 and zsyncmake 0.6.2.
+
+Both architectures were extracted without execution and compared with the
+October assets: the file inventory, launch scripts, desktop data and icons are
+identical apart from `.DirIcon` links; only compiled executables differ.
+Neither asset embeds separate notice files. The outer runtime pins in
+`distribution/appimage-source-inputs.json` still match upstream `fedfad5`.
+Hosted Linux bundles must still pass with the new packaging checks.
+
 ### Pre-Dispatch Checkpoint
 
 Manual desktop production selection now merges 250's overlay, validates exact
