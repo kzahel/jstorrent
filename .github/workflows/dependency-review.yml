@@ -24,6 +24,8 @@ on:
       - scripts/test_distribution_review.py
       - crates/rstorrent-remote-crypto/src/**
       - docs/tactical/evidence/381-opaque-bigint-reachability.md
+      - docs/tactical/evidence/395-dalek-avx512-reachability.md
+      - rust-toolchain.toml
       - .github/workflows/dependency-review.yml
 
 permissions:

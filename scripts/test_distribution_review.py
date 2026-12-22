@@ -279,6 +279,7 @@ class VulnerabilityExceptionTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.helper = audit.dependency_exceptions
         for name in ('Cargo.toml', 'Cargo.lock', self.helper.EVIDENCE,
+                     self.helper.DALEK_EVIDENCE, self.helper.TOOLCHAIN,
                      self.helper.CRYPTO_SOURCE + '/opaque.rs',
                      (Path(self.helper.CRYPTO_SOURCE).parent / 'Cargo.toml').as_posix()):
             p = self.root / name
@@ -299,17 +300,19 @@ class VulnerabilityExceptionTests(unittest.TestCase):
         current.start()
         self.addCleanup(current.stop)
         context = self.helper.collect_context(self.metadata, self.root)
-        self.exception = dict(zip(('advisory', 'package', 'version', 'source', 'checksum'),
-                                  self.helper.IDENTITY))
-        self.exception.update(reviewed_at='2026-10-24', expires='2026-11-12',
-                              evidence=self.helper.EVIDENCE, reason='Reviewed unreachable arithmetic',
-                              context_sha256=self.helper.fingerprint(context))
+        self.exceptions = [
+            {**dict(zip(('advisory', 'package', 'version', 'source', 'checksum'), identity)),
+             'reviewed_at': '2026-10-24', 'expires': '2026-11-12', 'evidence': evidence,
+             'reason': 'Reviewed unreachable code', 'context_sha256': self.helper.fingerprint(context)}
+            for identity, evidence in self.helper.REVIEWED.items()]
+        self.exception = self.exceptions[0]
         self.policy = {'reviewed_at': '2026-10-24', 'review_expires': '2026-11-12', 'warnings': [], 'release_blockers': [],
-                       'vulnerability_exceptions': [self.exception]}
-        self.cargo = {'vulnerabilities': {'count': 1, 'list': [{
-            'advisory': {'id': self.exception['advisory']},
-            'package': {k: self.exception[v] for k, v in (
-                ('name', 'package'), ('version', 'version'), ('source', 'source'), ('checksum', 'checksum'))}}]},
+                       'vulnerability_exceptions': self.exceptions}
+        self.cargo = {'vulnerabilities': {'count': len(self.exceptions), 'list': [{
+            'advisory': {'id': exception['advisory']},
+            'package': {'name': exception['package'],
+                        **{k: exception[k] for k in ('version', 'source', 'checksum')}}}
+            for exception in self.exceptions]},
             'rstorrent_vulnerability_context': context, 'warnings': {},
             'database': {'last-commit': 'abc', 'last-updated': '2026-10-24T00:00:00+00:00'}}
         self.npm = {'metadata': {'vulnerabilities': {'total': 0}}}
@@ -318,25 +321,29 @@ class VulnerabilityExceptionTests(unittest.TestCase):
     def review(self):
         return audit.review(self.cargo, self.npm, self.npm, self.policy, self.today, root=self.root)
 
-    def test_exact_exception_passes_without_hiding_the_finding(self):
+    def test_exact_exceptions_pass_without_hiding_the_findings(self):
         before = copy.deepcopy(self.cargo)
         result = self.review()
-        self.assertEqual(result['cargo_vulnerabilities'], 1)
+        self.assertEqual(result['cargo_vulnerabilities'], 2)
         self.assertEqual(result['unexcepted_cargo_vulnerabilities'], 0)
-        self.assertEqual(result['reviewed_vulnerability_exceptions'], [self.exception])
+        self.assertEqual(result['reviewed_vulnerability_exceptions'], self.exceptions)
         self.assertTrue(result['release_ready'])
         self.assertEqual(self.cargo, before)
 
     def test_exception_is_required_and_stale_or_duplicate_exceptions_fail(self):
-        for exceptions in ([], [self.exception, self.exception]):
+        first, second = self.exceptions
+        for exceptions in ([], [first], [second], [first, first], [first, second, second]):
             with self.subTest(exceptions=len(exceptions)):
                 self.policy['vulnerability_exceptions'] = exceptions
                 with self.assertRaises(ValueError):
                     self.review()
-        self.policy['vulnerability_exceptions'] = [self.exception]
-        self.cargo['vulnerabilities'] = {'count': 0, 'list': []}
-        with self.assertRaisesRegex(ValueError, 'inventory changed'):
-            self.review()
+        self.policy['vulnerability_exceptions'] = self.exceptions
+        findings = self.cargo['vulnerabilities']['list']
+        for remaining in ([], findings[:1], findings[1:], [findings[0], findings[0]]):
+            with self.subTest(findings=len(remaining)):
+                self.cargo['vulnerabilities'] = {'count': len(remaining), 'list': remaining}
+                with self.assertRaisesRegex(ValueError, 'inventory changed'):
+                    self.review()
 
     def test_changed_advisory_version_registry_or_checksum_is_not_excepted(self):
         finding = self.cargo['vulnerabilities']['list'][0]
@@ -359,7 +366,8 @@ class VulnerabilityExceptionTests(unittest.TestCase):
         original = copy.deepcopy(self.cargo['vulnerabilities'])
         for report in ({}, {'count': 1}, {'count': True, 'list': []},
                        {'count': 0, 'list': original['list']},
-                       {'count': 2, 'list': original['list'] * 2}):
+                       {'count': 3, 'list': original['list'] + original['list'][:1]},
+                       {'count': 4, 'list': original['list'] * 2}):
             with self.subTest(report=report):
                 self.cargo['vulnerabilities'] = report
                 with self.assertRaises(ValueError):
@@ -377,6 +385,20 @@ class VulnerabilityExceptionTests(unittest.TestCase):
         self.exception.update(reviewed_at='2026-10-24', expires='2026-11-12')
         self.today = date(2026, 11, 13)
         with self.assertRaisesRegex(ValueError, 'exception has expired'):
+            self.review()
+
+    def test_one_expired_exception_is_not_covered_by_the_other(self):
+        for exception in self.exceptions:
+            with self.subTest(advisory=exception['advisory']):
+                exception['expires'] = '2026-11-01'
+                self.today = date(2026, 11, 2)
+                with self.assertRaisesRegex(ValueError, 'exception has expired'):
+                    self.review()
+                exception['expires'] = '2026-11-12'
+
+    def test_exceptions_cannot_share_evidence(self):
+        self.exceptions[1]['evidence'] = self.helper.EVIDENCE
+        with self.assertRaisesRegex(ValueError, 'bounded review and evidence'):
             self.review()
 
     def test_reason_and_evidence_are_required(self):
@@ -453,7 +475,8 @@ class VulnerabilityExceptionTests(unittest.TestCase):
         backend['dependencies'].append(dependency['id'])
         context = self.helper.collect_context(self.metadata, self.root)
         self.cargo['rstorrent_vulnerability_context'] = context
-        self.exception['context_sha256'] = self.helper.fingerprint(context)
+        for exception in self.exceptions:
+            exception['context_sha256'] = self.helper.fingerprint(context)
         self.review()
         self.metadata['resolve']['nodes'][-1]['features'].append('changed')
         with self.assertRaisesRegex(ValueError, 'context changed'):

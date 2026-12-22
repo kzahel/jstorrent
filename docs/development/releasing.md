@@ -122,15 +122,16 @@ version-only PRs. Keep `open-pull-requests-limit: 0` on every configured entry;
 its required schedule does not enable version PRs with that limit. GitHub
 alerts, automatic security updates and the daily advisory workflow remain on.
 
-`distribution/dependency-review.json` permits one exact, expiring vulnerability
-exception for crypto-bigint 0.5.5 / RUSTSEC-2026-0387. The source-level
-Ristretto reachability investigation, remote-crypto sources/manifest and
-resolved backend dependency closure (identities, registry checksums, features,
-edges and immediate backend consumers) bind its approval. Collection and
+`distribution/dependency-review.json` permits two exact, expiring vulnerability
+exceptions, both reached only through stable OPAQUE: crypto-bigint 0.5.5 /
+RUSTSEC-2026-0387 and curve25519-dalek 4.1.3 / RUSTSEC-2026-0620. Their
+separate reachability investigations, the pinned Rust toolchain file,
+remote-crypto sources/manifest and resolved backend dependency closure (identities, registry checksums, features,
+edges and immediate backend consumers) bind each approval. Collection and
 review independently resolve the current locked all-feature graph. Changes to
 those inputs require explicit reassessment before updating `context_sha256`;
 never automatically regenerate that approval. Unrelated lockfile entries do
-not invalidate it. The current exception expires December 16, 2026; each
+not invalidate them. Both current exceptions expire January 21, 2027; each
 vulnerability exception remains limited to 30 days and cannot outlive the
 warning review.
 
@@ -140,9 +141,9 @@ inventory, verified GLib backport source and disabled rand logging feature.
 New findings or changed review evidence fail immediately. Renewing warning
 review does not renew a vulnerability exception. All raw findings remain in
 the audit report, and successful receipts retain the vulnerability count and
-full reviewed exception. Remove a stale exception when its finding disappears.
+full reviewed exceptions. Remove a stale exception when its finding disappears.
 npm and the iOS probe have no vulnerability exceptions. Upstream removal of
-the unused arithmetic dependency or a reviewed patch remains preferred.
+the affected dependencies or a reviewed patch remains preferred.
 The release source check audits committed inputs before package stamping.
 
 ## Website and remote controller

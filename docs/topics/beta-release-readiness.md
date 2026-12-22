@@ -1,5 +1,17 @@
 # Beta Release Readiness
 
+The December 22 repair clears the daily advisory review and the Linux bundle
+gate. Tactical [395](../tactical/395-release-dependency-maintenance.md#december-22-advisory-repair)
+updates the flagged Cargo and npm packages. Two findings remain behind stable
+OPAQUE: the expired crypto-bigint 0.5.5 exception is renewed, and
+curve25519-dalek 4.1.3 / RUSTSEC-2026-0620 gets its own exception because its
+affected AVX-512 backend is compiled only by nightly Rust. Both expire January
+21, 2027. The durable fix is the OPAQUE 5 / VOPRF 0.6 migration, still
+prerelease and requiring its own authentication qualification. Tactical
+[251](../tactical/251-jstorrent-ci-candidates-and-installed-update.md#december-1-output-plugin-rebuild)
+reviews the replaced AppImage output plugin. Hosted CI has not yet qualified
+either change.
+
 Tactical [395](../tactical/395-release-dependency-maintenance.md) repairs the
 November 16 advisory/compatibility release blockers. Bundled SQLite moves to
 3.54.1 with rusqlite 0.41.1; Quinn proto/UDP and rustix receive security

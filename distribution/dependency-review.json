@@ -9,11 +9,23 @@
       "version": "0.5.5",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "0dc92fb57ca44df6db8059111ab3af99a63d5d0f8375d9972e319a379c6bab76",
-      "reviewed_at": "2026-11-16",
-      "expires": "2026-12-16",
-      "reason": "Maintainer-authorized temporary exception after the bounded source trace found no path from the selected OPAQUE Ristretto password/TripleDh flow into the affected bigint arithmetic. Dalek performs curve/scalar operations; the borrowed elliptic-curve XMD helper expands SHA-512 bytes without bigint calls. This is source-level reachability evidence, not a compiled-code constant-time proof. No published stable OPAQUE/VOPRF upgrade removes this dependency; the newer OPAQUE 5.0.0-pre.0 / VOPRF 0.6.0-pre.2 migration requires separate authentication compatibility qualification. Remove the exception when the dependency/finding is removed; re-review changed source, features or graph before renewing, and prefer upstream dependency removal or a reviewed patch.",
+      "reviewed_at": "2026-12-22",
+      "expires": "2027-01-21",
+      "reason": "Renewed after reassessment found the reviewed source, features and backend graph unchanged; see the December 22 section of the evidence. No path was found from the selected OPAQUE Ristretto password/TripleDh flow into the affected bigint arithmetic. Dalek performs curve/scalar operations; the borrowed elliptic-curve XMD helper expands SHA-512 bytes without bigint calls. This is source-level reachability evidence, not a compiled-code constant-time proof. No published stable OPAQUE/VOPRF upgrade removes this dependency; the newer OPAQUE 5.0.0-pre.0 / VOPRF 0.6.0-pre.2 migration requires separate authentication compatibility qualification. Remove the exception when the dependency/finding is removed; re-review changed source, features or graph before renewing, and prefer upstream dependency removal or a reviewed patch.",
       "evidence": "docs/tactical/evidence/381-opaque-bigint-reachability.md",
-      "context_sha256": "98ed1a5f1b6c8a6feac1aee3e4ae34cb02b5de723ba5b03cf3c34ce517bf05e2"
+      "context_sha256": "f5c169e02192f1e9170f481b1005355f625a52f82a49912e2ec44a2dbcce9156"
+    },
+    {
+      "advisory": "RUSTSEC-2026-0620",
+      "package": "curve25519-dalek",
+      "version": "4.1.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
+      "reviewed_at": "2026-12-22",
+      "expires": "2027-01-21",
+      "reason": "The affected AVX-512 backend is compiled only when curve25519-dalek 4.1.3 detects a nightly Rust compiler. JSTorrent builds with the stable toolchain pinned in rust-toolchain.toml, which this approval is bound to; the serial and AVX2 backends are unaffected. This is source and build-configuration evidence, not a shipped-binary inspection. No 4.x release is patched, and stable OPAQUE 4.0.1 / VOPRF 0.5.0 require dalek 4. Remove the exception with the OPAQUE 5 / VOPRF 0.6 migration, and re-review before any toolchain change.",
+      "evidence": "docs/tactical/evidence/395-dalek-avx512-reachability.md",
+      "context_sha256": "f5c169e02192f1e9170f481b1005355f625a52f82a49912e2ec44a2dbcce9156"
     }
   ],
   "warnings": [

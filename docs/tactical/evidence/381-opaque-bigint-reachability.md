@@ -211,3 +211,27 @@ longer invalidate this approval. Any relevant change still requires explicit
 reassessment; the collector never writes approval hashes. This does not
 except SQLite, Quinn, rustix or a second finding, and does not prove compiled
 constant-time behavior. Tactical 395 records validation separately.
+
+## December 22 reassessment
+
+The November 16 renewal expired on December 16. The registry still offers no
+stable opaque-ke or voprf release without elliptic-curve 0.13; opaque-ke
+5.0.0-pre.0 and voprf 0.6.0-pre.2 remain prereleases.
+
+Audit contexts collected before and after the December dependency update were
+compared. The remote-crypto source and manifest, and all five reviewed
+backends' checksums, features, dependencies and dependents, are identical.
+Within the 65-package closure only serde, serde_core and serde_derive (1.0.229
+to 1.0.230) and pin-project-lite (0.2.17 to 0.2.19) change, together with the
+edges naming them. None implements the reviewed arithmetic. The separate P-256
+line moves to elliptic-curve 0.14.3 and is outside this finding.
+
+The selected Suite and the source trace above therefore keep the same
+conclusion and the same limits. Context schema 3 also binds the Rust toolchain
+file and the separate
+[dalek investigation](395-dalek-avx512-reachability.md).
+
+This reassessment proposes renewal through January 21, 2027. Unlike the
+earlier renewals, it was prepared by CI maintenance without recorded
+maintainer authorization. The maintainer decides by accepting or dropping the
+commit that contains it.

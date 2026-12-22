@@ -151,3 +151,20 @@ build, and website tests, check and build pass. Every changed web package has
 a source record when compared with the retained 0.3.1 source carrier. svgo
 output for the repository's SVGs and a selector-heavy sample is identical with
 css-what 7.0.0 and 8.1.0.
+
+### Remaining OPAQUE findings
+
+Stable opaque-ke 4.0.1 and voprf 0.5.0 hold two findings that no lockfile
+change can remove. The crypto-bigint exception expired on December 16, and
+curve25519-dalek 4.1.3 gained RUSTSEC-2026-0620 with no patched 4.x release.
+This supersedes the single-exception rule above: the policy now names exactly
+two findings, each with its own identity, evidence, reason and 30-day limit.
+The audit must report both, so a fixed, missing or additional finding fails.
+
+The [bigint reassessment](evidence/381-opaque-bigint-reachability.md#december-22-reassessment)
+finds the reviewed path unchanged. The
+[dalek investigation](evidence/395-dalek-avx512-reachability.md) shows that
+the affected backend requires nightly Rust, so the approval is also bound to
+`rust-toolchain.toml`. Both exceptions expire on January 21, 2027. They were
+prepared for the maintainer's decision and apply only if this change is
+accepted. Neither replaces the OPAQUE 5 migration.
