@@ -517,7 +517,7 @@
       "status": "submitted",
       "submitted": "2026-12-31",
       "firstPublic": null,
-      "channelBasis": "Signed Android Release requested for Tacticals 406 and 407 (instant navigation, view-hub/large-list responsiveness, Compose 1.10, Baseline Profiles, broadcast ContextImpl fix, service startup/teardown race fixes, and coalesced diagnostics debug trace fix), superseding withdrawn 1.0.42. This entry records exact tagged host source for CI; signed construction, Play internal upload, and 100% production submission are in progress.",
+      "channelBasis": "Signed build 53032317815 and full CI 53032462024 qualify Tacticals 406 and 407 (instant navigation, view-hub/large-list responsiveness, Compose 1.10, Baseline Profiles, broadcast ContextImpl fix, service startup/teardown race fixes, and coalesced diagnostics debug trace fix), superseding withdrawn 1.0.42. Internal workflow 53037209680 (deployment 8993405222) uploads the AAB, SHA-256 ce108229a1c3b0bab17a6825982087ec5f15d790f955f30086e1a57502e77dcf. Production workflow 53037370440 (deployment 8993413927) promotes that exact bundle (uploaded=false) to 100% with status completed. Play accepted the production edit; Google review and first public availability are not yet confirmed.",
       "roles": ["host"]
     }
   ]
