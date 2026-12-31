@@ -538,7 +538,9 @@ class ProductEngineService : Service() {
                     // Only the torrent list carries storage, settings and
                     // torrent work; other streams tick several times a second.
                     if (driveSaf) saf.updateSafRootState(product)
-                    if (BuildConfig.DEBUG) productViewTrace(update, product)?.let { Log.i(TAG, it) }
+                    if (BuildConfig.DEBUG) {
+                        productViewTraces(update, product).forEach { Log.i(TAG, it) }
+                    }
                     if (driveSaf) {
                         lifecycleCoordinator.updateWork(
                             classifyProductLifetimeTorrentViews(

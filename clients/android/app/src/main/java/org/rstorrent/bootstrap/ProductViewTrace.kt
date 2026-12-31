@@ -1,5 +1,6 @@
 package org.rstorrent.bootstrap
 
+import org.rstorrent.session.uniffi.DiagnosticEvent
 import org.rstorrent.session.uniffi.DiagnosticValue
 import org.rstorrent.session.uniffi.IndexRange
 import org.rstorrent.session.uniffi.ViewPatch
@@ -16,7 +17,19 @@ private val TRACE_WHITESPACE = Regex("\\s+")
 internal fun productViewTrace(
     update: ViewUpdate,
     product: ProductState,
-): String? {
+): String? = productViewTraces(update, product).lastOrNull()
+
+/**
+ * Debug-only `view_update` evidence lines for an update.
+ *
+ * Bounded coalescing on the diagnostics stream can deliver multiple new
+ * diagnostic events inside one [ViewPatch.Diagnostics] batch; emit one trace
+ * line per event in arrival order so logcat assertions see every event.
+ */
+internal fun productViewTraces(
+    update: ViewUpdate,
+    product: ProductState,
+): List<String> {
     // Session rates arrive every 500 ms for the library header; tracing
     // them would flood the log without describing any torrent.
     val payload = update.payload
@@ -24,8 +37,25 @@ internal fun productViewTrace(
         (payload is ViewUpdatePayload.Snapshot && payload.snapshot is ViewSnapshot.SessionCurrentRates) ||
         (payload is ViewUpdatePayload.Patch && payload.patch is ViewPatch.SessionCurrentRates)
     ) {
-        return null
+        return emptyList()
     }
+    if (
+        payload is ViewUpdatePayload.Patch &&
+        payload.patch is ViewPatch.Diagnostics &&
+        payload.patch.events.isNotEmpty()
+    ) {
+        return payload.patch.events.map { event ->
+            formatProductViewTrace(update, product, event)
+        }
+    }
+    return listOf(formatProductViewTrace(update, product, product.diagnostics.lastOrNull()))
+}
+
+private fun formatProductViewTrace(
+    update: ViewUpdate,
+    product: ProductState,
+    diagnostic: DiagnosticEvent?,
+): String {
     val kind =
         when (update.payload) {
             is ViewUpdatePayload.Snapshot -> "snapshot"
@@ -36,7 +66,6 @@ internal fun productViewTrace(
         product.selectedTorrent?.let(product.torrents::get)
             ?: product.torrents.values.firstOrNull()
     val active = product.selectedTorrent?.let(product.pieces::get)?.active?.firstOrNull()
-    val diagnostic = product.diagnostics.lastOrNull()
     val diagnosticDetail =
         diagnostic
             ?.fields
