@@ -495,6 +495,18 @@
       "firstPublic": null,
       "channelBasis": "Signed build 44615634237 and full CI 44615855018 qualify the crash fixes in Tacticals 399 and 400. Internal workflow 44627408603 uploads the AAB, SHA-256 95bf37e0c03223fa3a903ddfded002728673d1eade108f39dae7e284041c5914, and Play upgrades an existing Chromebook Pixel install from 1.0.40 to 1.0.41. Production workflow 44627928607 promotes that bundle to 100%, recorded by deployment 7927469122. Play accepted the production edit (Tactical 401).",
       "roles": ["host"]
+    },
+    {
+      "surface": "android",
+      "version": "1.0.42",
+      "tag": "android-v1.0.42",
+      "commit": "b9d98d2c936d9fd81bdd7ce3f413283f82e0440b",
+      "channel": "play-production",
+      "status": "submitted",
+      "submitted": "2026-12-31",
+      "firstPublic": null,
+      "channelBasis": "Signed Android Release requested for Tacticals 406 and 407 (instant navigation, view-hub/large-list responsiveness, Compose 1.10, Baseline Profiles, broadcast ContextImpl fix, and service startup/teardown race fixes). This entry records exact tagged host source for CI; signed construction, Play internal upload, and 100% production submission are in progress.",
+      "roles": ["host"]
     }
   ]
 }
