@@ -24,10 +24,8 @@ pub(super) fn patch_for(
     spec: &SubscriptionSpec,
     previous: &BTreeMap<String, TorrentModel>,
     current: &BTreeMap<String, TorrentModel>,
-    previous_storage: Option<&StorageSettingsSnapshot>,
-    current_storage: &StorageSettingsSnapshot,
-    previous_client_settings: Option<&ClientSettingsRuntimeView>,
-    current_client_settings: &ClientSettingsRuntimeView,
+    changed_storage: Option<&StorageSettingsSnapshot>,
+    changed_client_settings: Option<&ClientSettingsRuntimeView>,
 ) -> Option<ViewPatch> {
     match (&spec.selector, spec.projection) {
         (ViewSelector::TorrentList, ViewProjection::Summary) => {
@@ -48,21 +46,17 @@ pub(super) fn patch_for(
                 .filter(|id| !current.contains_key(*id))
                 .cloned()
                 .collect::<Vec<_>>();
-            let storage =
-                (previous_storage != Some(current_storage)).then(|| current_storage.clone());
-            let client_settings = (previous_client_settings != Some(current_client_settings))
-                .then(|| current_client_settings.clone());
             (!upsert.is_empty()
                 || !updates.is_empty()
                 || !removed.is_empty()
-                || storage.is_some()
-                || client_settings.is_some())
-            .then_some(ViewPatch::TorrentList {
+                || changed_storage.is_some()
+                || changed_client_settings.is_some())
+            .then(|| ViewPatch::TorrentList {
                 upsert,
                 updates,
                 removed,
-                storage,
-                client_settings,
+                storage: changed_storage.cloned(),
+                client_settings: changed_client_settings.cloned(),
             })
         }
         (ViewSelector::Torrent { torrent_id }, ViewProjection::Summary) => {

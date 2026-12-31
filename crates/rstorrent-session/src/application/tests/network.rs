@@ -1471,6 +1471,7 @@ async fn application_shutdown_joins_terminal_dht_view_forwarding() {
                 break;
             }
         }
+        assert_eq!(subscription.next_update().await, None);
     })
     .await
     .expect("terminal DHT view timed out");

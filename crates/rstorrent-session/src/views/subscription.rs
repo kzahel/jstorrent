@@ -53,28 +53,27 @@ pub(super) struct QueuedUpdate {
 }
 
 impl SubscriberInner {
+    pub(super) fn close(&self, discard_pending: bool) {
+        {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.closed = true;
+            if discard_pending {
+                queue.entries.clear();
+                queue.queued_bytes = 0;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
     pub(super) fn enqueue_snapshot(
         &self,
         revision: u64,
         snapshot: ViewSnapshot,
     ) -> Result<(), SubscriptionError> {
         self.replace_with_snapshot(revision, snapshot)
-    }
-
-    pub(super) fn enqueue_patch(
-        &self,
-        revision: u64,
-        patch: ViewPatch,
-    ) -> Result<(), SubscriptionError> {
-        self.enqueue(revision, ViewUpdatePayload::Patch { patch }, true)
-    }
-
-    pub(super) fn enqueue_diagnostic_patch(
-        &self,
-        revision: u64,
-        patch: ViewPatch,
-    ) -> Result<(), SubscriptionError> {
-        self.enqueue(revision, ViewUpdatePayload::Patch { patch }, false)
     }
 
     pub(super) fn enqueue_speed_history(
@@ -155,12 +154,12 @@ impl SubscriberInner {
         Ok(())
     }
 
-    pub(super) fn enqueue(
+    pub(super) fn enqueue_patch(
         &self,
         revision: u64,
-        payload: ViewUpdatePayload,
-        allow_coalesce: bool,
+        patch: ViewPatch,
     ) -> Result<(), SubscriptionError> {
+        let payload = ViewUpdatePayload::Patch { patch };
         let mut queue = self
             .queue
             .lock()
@@ -168,8 +167,7 @@ impl SubscriberInner {
         if queue.closed || queue.needs_resync {
             return Ok(());
         }
-        if allow_coalesce
-            && let Some(back) = queue.entries.back_mut()
+        if let Some(back) = queue.entries.back_mut()
             && coalesce(&mut back.update, &payload)
         {
             let (previous_bytes, next_bytes) = {

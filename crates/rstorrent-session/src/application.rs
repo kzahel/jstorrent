@@ -643,6 +643,7 @@ pub struct ApplicationService {
     speed_history: Option<SpeedHistoryRuntime>,
     eta_runtime: Option<TorrentEtaRuntime>,
     views: ViewHub,
+    subscriptions: ApplicationSubscriptions,
     view_set_reaper: Option<ViewSetLeaseReaper>,
     admission_wake: Arc<Notify>,
     admission_started_at: Instant,
@@ -656,6 +657,47 @@ pub struct ApplicationService {
     maintenance_task: Option<JoinHandle<()>>,
     product_milestone_drain: Option<ProductMilestoneDrain>,
     download_manifests: Option<DownloadManifestWriter>,
+}
+
+/// Direct view admission independent of the application command lock.
+#[derive(Clone, Debug)]
+pub struct ApplicationSubscriptions {
+    views: Arc<Mutex<Option<ViewHub>>>,
+}
+
+impl ApplicationSubscriptions {
+    pub fn subscribe(&self, spec: SubscriptionSpec) -> Result<ViewSubscription, SubscriptionError> {
+        self.views
+            .lock()
+            .map_err(|_| SubscriptionError::Internal("subscription handle is poisoned".to_owned()))?
+            .as_ref()
+            .ok_or(SubscriptionError::Closed)?
+            .subscribe(spec)
+    }
+
+    /// Permanently closes admission and retires active direct subscriptions.
+    pub fn close(&self) {
+        let mut current = self
+            .views
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(views) = current.take() {
+            views.close_all_subscriptions();
+        }
+    }
+
+    fn replace_hub(&self, views: &ViewHub) {
+        let mut current = self
+            .views
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(current) = current.as_mut() {
+            current.close_all_subscriptions();
+            current.clone_from(views);
+        } else {
+            views.close_all_subscriptions();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1104,6 +1146,9 @@ impl ApplicationService {
             speed_recorder,
             speed_history: Some(speed_history),
             eta_runtime: Some(eta_runtime),
+            subscriptions: ApplicationSubscriptions {
+                views: Arc::new(Mutex::new(Some(views.clone()))),
+            },
             views,
             view_set_reaper: Some(view_set_reaper),
             admission_wake,
@@ -3567,6 +3612,10 @@ impl ApplicationService {
         Ok(self.views.subscribe(spec)?)
     }
 
+    pub fn subscription_handle(&self) -> ApplicationSubscriptions {
+        self.subscriptions.clone()
+    }
+
     pub fn open_view_set(
         &self,
         owner: ViewSetOwner,
@@ -3921,6 +3970,7 @@ impl ApplicationService {
         &mut self,
         options: ShutdownOptions,
     ) -> Result<(), ApplicationError> {
+        self.views.close_subscription_admission();
         let mut active_join_error = None;
         let mut shutdown_error = None;
         self.media.revoke_all();
@@ -4077,6 +4127,7 @@ impl ApplicationService {
         {
             active_join_error = Some(format!("view-set lease reaper: {error}"));
         }
+        self.views.finish_subscriptions();
         self.close_view_sets();
         options.report(ShutdownProgress::Finished);
         if let Some(error) = shutdown_error {
@@ -4115,15 +4166,22 @@ impl ApplicationService {
             let _ = placeholder.shutdown().await;
             return Err(error);
         }
-        let old = std::mem::replace(self, placeholder);
+        let old = self.replace_profile_service(placeholder);
         drop(old);
         self.reset_config = config.clone();
         self.reset_incomplete = true;
         crate::profile_reset::clear_private_profile(&profile_root)?;
         let fresh = Self::open(config).await?;
-        let mut placeholder = std::mem::replace(self, fresh);
+        let mut placeholder = self.replace_profile_service(fresh);
         placeholder.shutdown().await?;
         Ok(())
+    }
+
+    fn replace_profile_service(&mut self, mut replacement: Self) -> Self {
+        // Both the temporary and fresh service have distinct projection epochs.
+        replacement.subscriptions.clone_from(&self.subscriptions);
+        replacement.subscriptions.replace_hub(&replacement.views);
+        std::mem::replace(self, replacement)
     }
 
     fn store_mut(&self) -> Result<MutexGuard<'_, SessionStore>, ApplicationError> {

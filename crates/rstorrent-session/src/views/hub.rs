@@ -81,6 +81,7 @@ pub(crate) struct HubState {
     speed: Arc<Mutex<SessionRateHistory>>,
     diagnostics: DiagnosticStore,
     subscribers: BTreeMap<u64, Weak<SubscriberInner>>,
+    subscriptions_closed: bool,
     next_stream_id: u64,
     pub(crate) view_sets: BTreeMap<String, Arc<ViewSetInner>>,
     pub(crate) view_set_lease: Duration,
@@ -164,6 +165,7 @@ impl ViewHub {
                 speed,
                 diagnostics: DiagnosticStore::default(),
                 subscribers: BTreeMap::new(),
+                subscriptions_closed: false,
                 next_stream_id: 1,
                 view_sets: BTreeMap::new(),
                 view_set_lease,
@@ -186,6 +188,9 @@ impl ViewHub {
             .inner
             .lock()
             .map_err(|_| SubscriptionError::Internal("view hub lock is poisoned".to_owned()))?;
+        if hub.subscriptions_closed {
+            return Err(SubscriptionError::Closed);
+        }
         let stream_id = hub.next_stream_id;
         hub.next_stream_id = hub
             .next_stream_id
@@ -218,6 +223,40 @@ impl ViewHub {
             inner,
             hub: Arc::downgrade(&self.inner),
         })
+    }
+
+    /// Permanently closes direct subscription admission and retires active streams.
+    pub fn close_all_subscriptions(&self) {
+        let mut hub = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hub.subscriptions_closed = true;
+        for subscriber in std::mem::take(&mut hub.subscribers)
+            .into_values()
+            .filter_map(|subscriber| subscriber.upgrade())
+        {
+            subscriber.close(true);
+        }
+        self.speed_interest.notify_one();
+    }
+
+    pub(crate) fn close_subscription_admission(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .subscriptions_closed = true;
+    }
+
+    /// Ends direct delivery after pending updates, including terminal state.
+    pub(crate) fn finish_subscriptions(&self) {
+        let hub = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for subscriber in hub.subscribers.values().filter_map(Weak::upgrade) {
+            subscriber.close(false);
+        }
     }
 
     pub(crate) fn speed_tick_interval(&self) -> Option<Duration> {
@@ -1752,6 +1791,15 @@ impl HubState {
         let revision = self.revision;
         self.retain_live_view_sets();
         let current = &self.torrents;
+        let changed_storage = previous_storage
+            .filter(|storage| *storage != &self.storage)
+            .map(|_| &self.storage);
+        let changed_client_settings = previous_client_settings
+            .filter(|settings| *settings != &self.client_settings)
+            .map(|_| &self.client_settings);
+        // The hub already holds the new state. Attempt every delivery before
+        // returning the first error so consumers can observe this transition.
+        let mut result = Ok(());
         self.subscribers.retain(|_, weak| weak.strong_count() != 0);
         let subscribers = self
             .subscribers
@@ -1759,53 +1807,60 @@ impl HubState {
             .filter_map(Weak::upgrade)
             .collect::<Vec<_>>();
         for subscriber in subscribers {
-            if projection_requires_snapshot(&subscriber.spec, previous, current) {
-                subscriber.enqueue_snapshot(revision, self.snapshot_for(&subscriber.spec))?;
-                continue;
-            }
-            let patch = patch_for(
+            let delivery = if projection_requires_snapshot(&subscriber.spec, previous, current) {
+                match subscriber.enqueue_snapshot(revision, self.snapshot_for(&subscriber.spec)) {
+                    Err(SubscriptionError::Closed) => Ok(()),
+                    delivery => delivery,
+                }
+            } else if let Some(patch) = patch_for(
                 &subscriber.spec,
                 previous,
                 current,
-                previous_storage.filter(|storage| *storage != &self.storage),
-                &self.storage,
-                previous_client_settings.filter(|settings| *settings != &self.client_settings),
-                &self.client_settings,
-            );
-            if let Some(patch) = patch {
-                subscriber.enqueue_patch(revision, patch)?;
-            }
+                changed_storage,
+                changed_client_settings,
+            ) {
+                subscriber.enqueue_patch(revision, patch)
+            } else {
+                continue;
+            };
+            result = result.and(delivery);
         }
         let view_sets = self.view_sets.values().cloned().collect::<Vec<_>>();
         for view_set in view_sets {
-            for spec in view_set.view_specs()? {
+            let specs = match view_set.view_specs() {
+                Ok(specs) => specs,
+                Err(error) => {
+                    result = result.and(Err(error.into()));
+                    continue;
+                }
+            };
+            for spec in specs {
                 let subscription = spec.subscription_spec(DEFAULT_VIEW_SET_QUEUE_BYTES);
-                if projection_requires_snapshot(&subscription, previous, current) {
+                let delivery = if projection_requires_snapshot(&subscription, previous, current) {
                     view_set.enqueue_snapshot(
                         spec.view_id(),
                         self.snapshot_for(&subscription),
                         revision,
-                    )?;
-                    continue;
-                }
-                if let Some(patch) = patch_for(
+                    )
+                } else if let Some(patch) = patch_for(
                     &subscription,
                     previous,
                     current,
-                    previous_storage.filter(|storage| *storage != &self.storage),
-                    &self.storage,
-                    previous_client_settings.filter(|settings| *settings != &self.client_settings),
-                    &self.client_settings,
+                    changed_storage,
+                    changed_client_settings,
                 ) {
-                    view_set.enqueue_patch(spec.view_id(), patch, revision)?;
-                }
+                    view_set.enqueue_patch(spec.view_id(), patch, revision)
+                } else {
+                    continue;
+                };
+                result = result.and(delivery.map_err(SubscriptionError::from));
             }
         }
         let index_changed = self.sync_library_index();
         if index_changed || library_progress_changed(previous, &self.torrents) {
-            self.publish_library(LibraryChange::Durable)?;
+            result = result.and(self.publish_library(LibraryChange::Durable));
         }
-        Ok(())
+        result
     }
 
     fn publish_disk_changes(
@@ -1965,7 +2020,7 @@ impl HubState {
                 selector_torrent_id(&subscriber.spec.selector),
                 &event,
             ) {
-                subscriber.enqueue_diagnostic_patch(
+                subscriber.enqueue_patch(
                     revision,
                     ViewPatch::Diagnostics {
                         events: vec![event.clone()],
@@ -2230,12 +2285,7 @@ impl ViewSubscription {
     }
 
     pub fn close(&self) {
-        if let Ok(mut queue) = self.inner.queue.lock() {
-            queue.closed = true;
-            queue.entries.clear();
-            queue.queued_bytes = 0;
-        }
-        self.inner.notify.notify_one();
+        self.inner.close(true);
     }
 }
 

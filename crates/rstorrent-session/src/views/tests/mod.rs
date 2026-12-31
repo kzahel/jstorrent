@@ -3,5 +3,6 @@
 mod library;
 mod projection;
 mod ranges;
+mod snapshot_sizes;
 mod subscription;
 mod support;
