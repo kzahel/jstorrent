@@ -240,8 +240,16 @@ data class SettingsDraftState<K : Any>(
     }
 }
 
+/**
+ * Begins submitting [current] when it has edits to send. [expectedRevision] is
+ * the durable revision the host must still be at. The service passes the
+ * latest revision any stream delivered: a change that leaves these settings
+ * alone advances the host without resending them, so the draft's own
+ * authority revision can be older than the host's.
+ */
 internal fun <K : Any> captureSettingsDraftRequest(
     current: SettingsDraftState<K>,
+    expectedRevision: String? = current.authorityRevision,
 ): SettingsDraftDispatch<K> {
     val prepared =
         if (current.submission == null &&
@@ -254,14 +262,15 @@ internal fun <K : Any> captureSettingsDraftRequest(
         }
     val submission = prepared.submission
     val key = prepared.resourceKey
-    val revision = prepared.authorityRevision
     val request =
         if (submission != null &&
             submission.acceptedRevision == null &&
             key != null &&
-            revision != null
+            // Nothing is sent before the host has stated these settings.
+            prepared.authorityRevision != null &&
+            expectedRevision != null
         ) {
-            SettingsDraftRequest(key, revision, submission.values)
+            SettingsDraftRequest(key, expectedRevision, submission.values)
         } else {
             null
         }

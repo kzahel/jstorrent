@@ -4081,7 +4081,11 @@ class ProductEngineService : Service() {
         if (!clientSettingsRequestActive.compareAndSet(false, true)) return
         var request: SettingsDraftRequest<ClientSettingsField>? = null
         mutableState.update { product ->
-            val captured = captureSettingsDraftRequest(product.clientSettingsDraft)
+            val captured =
+                captureSettingsDraftRequest(
+                    product.clientSettingsDraft,
+                    product.latestDurableRevision(),
+                )
             request = captured.request
             product.copy(clientSettingsDraft = captured.draft)
         }
@@ -4132,7 +4136,11 @@ class ProductEngineService : Service() {
         if (!torrentSettingsRequestActive.compareAndSet(false, true)) return
         var request: SettingsDraftRequest<TorrentSettingsField>? = null
         mutableState.update { product ->
-            val captured = captureSettingsDraftRequest(product.torrentSettingsDraft)
+            val captured =
+                captureSettingsDraftRequest(
+                    product.torrentSettingsDraft,
+                    product.latestDurableRevision(),
+                )
             request = captured.request
             product.copy(torrentSettingsDraft = captured.draft)
         }

@@ -282,6 +282,10 @@ class MainActivity : ComponentActivity() {
                 presentProductService(service)
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                     deliverPendingProductStarts()
+                    // The activity unbinds in onStop and binding is
+                    // asynchronous, so onResume usually ran with no service
+                    // and its folder grant recheck did nothing.
+                    service.refreshSafStorageState()
                 }
                 serviceStopWatch?.cancel()
                 serviceStopWatch =
@@ -599,6 +603,7 @@ class MainActivity : ComponentActivity() {
         }
         productService.value?.refreshNotificationEligibility()
         // Android settings can revoke a folder grant while the app is away.
+        // After a stop no service is bound yet; onServiceConnected rechecks.
         productService.value?.refreshSafStorageState()
     }
 

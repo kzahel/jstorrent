@@ -424,23 +424,31 @@ fun ProductApp(
         state.externalIntake
             ?.takeIf { pendingSelection == null && state.dataReset == null }
             ?.let { intake ->
+            // The dialog follows the intake's own state, so a command that
+            // found no service leaves it as it was.
+            val confirm: (Long) -> Unit =
+                onConfirmExternalIntake ?: {
+                    ui.act { confirmExternalIntake(it, awaitFileSelection = false) }
+                }
+            val chooseFiles: (Long) -> Unit =
+                onChooseExternalFiles ?: {
+                    ui.act { confirmExternalIntake(it, awaitFileSelection = true) }
+                }
+            val retry: (Long) -> Unit =
+                onRetryExternalIntake ?: { ui.act { retryExternalIntake(it) } }
+            val cancel: (Long) -> Unit =
+                onCancelExternalIntake ?: { ui.act { cancelExternalIntake(it) } }
             ExternalTorrentIntakeDialog(
                 intake = intake,
                 storageRootReady = state.storageRootReady,
                 repairRootId = state.storage?.defaultRoot,
                 onSelectStorage = onSelectStorage,
                 onRepairStorage = onRepairStorage,
-                onConfirm =
-                    onConfirmExternalIntake ?: {
-                        ui.act { confirmExternalIntake(it, awaitFileSelection = false) }
-                    },
+                onConfirm = confirm,
                 rootLabel = state.storageRootLabel ?: stringResource(R.string.download_folder),
-                onChooseFiles =
-                    onChooseExternalFiles ?: {
-                        ui.act { confirmExternalIntake(it, awaitFileSelection = true) }
-                    },
-                onRetry = onRetryExternalIntake ?: { ui.act { retryExternalIntake(it) } },
-                onCancel = onCancelExternalIntake ?: { ui.act { cancelExternalIntake(it) } },
+                onChooseFiles = chooseFiles,
+                onRetry = retry,
+                onCancel = cancel,
             )
         }
         state.pendingSelection?.takeIf {
@@ -532,14 +540,18 @@ fun ProductApp(
             )
         }
         state.dataReset?.let { reset ->
+            val retry: () -> Unit = onRetryDataReset ?: { ui.act { retryDataReset() } }
+            val finishKeepingFiles: () -> Unit =
+                onFinishDataResetKeepingFiles ?: {
+                    ui.act { finishDataResetKeepingRemainingFiles() }
+                }
+            val done: () -> Unit =
+                onDismissCompletedDataReset ?: { ui.act { dismissCompletedDataReset() } }
             ProductDataResetDialog(
                 reset = reset,
-                onRetry = onRetryDataReset ?: { ui.act { retryDataReset() } },
-                onFinishKeepingFiles =
-                    onFinishDataResetKeepingFiles ?: {
-                        ui.act { finishDataResetKeepingRemainingFiles() }
-                    },
-                onDone = onDismissCompletedDataReset ?: { ui.act { dismissCompletedDataReset() } },
+                onRetry = retry,
+                onFinishKeepingFiles = finishKeepingFiles,
+                onDone = done,
             )
         }
     }
@@ -563,7 +575,7 @@ private fun rememberProductUiModel(
     if (stateOverride != null) {
         val source =
             remember(model) {
-                MutableStateFlow(stateOverride).also { model.follow(it, connected = false) }
+                MutableStateFlow(stateOverride).also(model::followFixed)
             }
         SideEffect { source.value = stateOverride }
     } else {
@@ -983,19 +995,24 @@ private fun ProductNavigationEffects(
     model: ProductUiModel,
     host: ProductAppHost,
 ) {
-    val ready by model.ready.collect()
+    // A notification can open the app before its service is bound again.
+    // Until the bound service's own torrent list has loaded, the state shown
+    // is one kept from before, and a target judged against it could be
+    // reported missing while it exists. Keyed on this, the effect runs again
+    // once the live list is in.
+    val sessionLoaded by model.sessionLoaded.collect()
     val externalIntakeId by model.externalIntakeId.collect()
     val notificationNavigation = host.notificationNavigation
     val torrentMissingMessage = stringResource(R.string.notification_torrent_missing)
     val folderMissingMessage = stringResource(R.string.notification_folder_missing)
     LaunchedEffect(
         notificationNavigation?.sequence,
-        ready,
+        sessionLoaded,
         torrentMissingMessage,
         folderMissingMessage,
     ) {
         val target = notificationNavigation ?: return@LaunchedEffect
-        if (!ready) return@LaunchedEffect
+        if (!sessionLoaded) return@LaunchedEffect
         val state = model.state
         when (target) {
             is ProductNotificationNavigation.Torrent -> {
@@ -1035,29 +1052,42 @@ private fun RemoveTorrentsDialog(
 ) {
     val targets = host.removeTargets
     if (targets.isEmpty()) return
+    val actionable by model.actionable.collect()
     val remove = { policy: RemovalDataPolicy ->
-        model.act { targets.forEach { removeTorrent(it, policy) } }
-        // Deleting data can keep the torrent listed for a while, so leave
-        // its detail now; the library shows the removal and any failure.
-        val shown = navController.currentBackStackEntry?.arguments?.getString("torrentId")
-        if (shown in targets) navController.popBackStack()
-        host.removeTargets = emptySet()
+        // A removal that was not sent keeps its dialog and its detail screen.
+        if (model.performed { targets.forEach { removeTorrent(it, policy) } }) {
+            // Deleting data can keep the torrent listed for a while, so leave
+            // its detail now; the library shows the removal and any failure.
+            val shown = navController.currentBackStackEntry?.arguments?.getString("torrentId")
+            if (shown in targets) navController.popBackStack()
+            host.removeTargets = emptySet()
+        }
     }
     RemoveDialog(
         count = targets.size,
+        enabled = actionable,
         onDismiss = { host.removeTargets = emptySet() },
         onKeep = { remove(RemovalDataPolicy.KEEP) },
         onDelete = { remove(RemovalDataPolicy.DELETE_DATA) },
     )
 }
 
+/**
+ * Sends a command whose caller then presents it as done: closes a dialog,
+ * leaves a screen, offers an undo. False when no service took it. A fixed
+ * state has no service to refuse, so its command counts as sent.
+ */
+private inline fun ProductUiModel.performed(action: ProductEngineService.() -> Unit): Boolean =
+    act(action) || presentsFixedState
+
+/** Returns whether the add was sent. */
 private fun addMagnet(
     model: ProductUiModel,
     text: String,
     chooseFiles: Boolean,
-) {
+): Boolean {
     val magnets = splitMagnetLinks(text)
-    model.act {
+    return model.performed {
         if (magnets.size <= 1) {
             addMagnet(
                 text,
@@ -1155,12 +1185,12 @@ private fun LibraryRoute(
     )
     if (addOpen) {
         val ready by model.ready.collect()
+        val actionable by model.actionable.collect()
         AddTorrentDialog(
-            enabled = ready,
+            enabled = ready && actionable,
             onDismiss = { addOpen = false },
             onAddMagnet = { magnet, chooseFiles ->
-                addMagnet(model, magnet, chooseFiles)
-                addOpen = false
+                if (addMagnet(model, magnet, chooseFiles)) addOpen = false
             },
             onBrowse = {
                 addOpen = false
@@ -1208,19 +1238,26 @@ private fun TorrentsRoute(
             // Archiving pauses; undo resumes the torrents that were running.
             val torrents = model.state.torrents
             val wasRunning = ids.filter { torrents[it]?.runningBeforeArchive() == true }
-            model.act { archive(ids) }
-            // Undo reaches the service bound when it is tapped.
-            host.onUndoableAction(
-                resources.getQuantityString(R.plurals.library_archived_count, ids.size, ids.size),
-                undoLabel,
-            ) { model.act { restoreArchive(ids, resume = wasRunning) } }
+            // Only a command that was sent is announced and can be undone.
+            val sent = model.performed { archive(ids) }
+            if (sent) {
+                // Undo reaches the service bound when it is tapped.
+                host.onUndoableAction(
+                    resources.getQuantityString(R.plurals.library_archived_count, ids.size, ids.size),
+                    undoLabel,
+                ) { model.act { restoreArchive(ids, resume = wasRunning) } }
+            }
+            sent
         },
         onRestore = { ids ->
-            model.act { restoreArchive(ids) }
-            host.onUndoableAction(
-                resources.getQuantityString(R.plurals.library_restored_count, ids.size, ids.size),
-                undoLabel,
-            ) { model.act { archive(ids) } }
+            val sent = model.performed { restoreArchive(ids) }
+            if (sent) {
+                host.onUndoableAction(
+                    resources.getQuantityString(R.plurals.library_restored_count, ids.size, ids.size),
+                    undoLabel,
+                ) { model.act { archive(ids) } }
+            }
+            sent
         },
         onRemove = { host.removeTargets = it },
         onSpeed = { navController.navigate(ProductRoutes.SPEED) },
@@ -1461,6 +1498,7 @@ private fun RemoveStorageRootDialog(
 ) {
     var deleteFolderData by remember { mutableStateOf(false) }
     val usage by remember(model, rootId) { model.storageRootUsage(rootId) }.collect()
+    val actionable by model.actionable.collect()
     val roots = storage?.roots.orEmpty()
     val label = roots.singleOrNull { it.rootId == rootId }?.label ?: rootId
     val using = usage.torrents
@@ -1526,9 +1564,13 @@ private fun RemoveStorageRootDialog(
         },
         confirmButton = {
             TextButton(
+                enabled = actionable,
                 onClick = {
-                    model.act { removeSafRoot(rootId, deleteData = deleteFolderData && using > 0) }
-                    onDismiss()
+                    val sent =
+                        model.performed {
+                            removeSafRoot(rootId, deleteData = deleteFolderData && using > 0)
+                        }
+                    if (sent) onDismiss()
                 },
             ) {
                 Text(stringResource(R.string.action_remove))
@@ -3084,6 +3126,8 @@ private fun ArchivedBanner(onRestore: () -> Unit) {
 @Composable
 private fun RemoveDialog(
     count: Int,
+    /** False while the removal has nowhere to go. */
+    enabled: Boolean,
     onDismiss: () -> Unit,
     onKeep: () -> Unit,
     onDelete: () -> Unit,
@@ -3092,11 +3136,17 @@ private fun RemoveDialog(
         onDismissRequest = onDismiss,
         title = { Text(pluralStringResource(R.plurals.remove_torrent_title, count, count)) },
         text = { Text(stringResource(R.string.remove_torrent_detail)) },
-        confirmButton = { TextButton(onClick = onDelete) { Text(stringResource(R.string.action_delete_data)) } },
+        confirmButton = {
+            TextButton(enabled = enabled, onClick = onDelete) {
+                Text(stringResource(R.string.action_delete_data))
+            }
+        },
         dismissButton = {
             Row {
                 TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-                TextButton(onClick = onKeep) { Text(stringResource(R.string.action_keep_data)) }
+                TextButton(enabled = enabled, onClick = onKeep) {
+                    Text(stringResource(R.string.action_keep_data))
+                }
             }
         },
     )

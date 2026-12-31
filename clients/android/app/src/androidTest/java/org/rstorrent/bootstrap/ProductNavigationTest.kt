@@ -37,6 +37,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.rstorrent.bootstrap.ui.ProductApp
 import org.rstorrent.bootstrap.ui.LibraryBrowseState
 import org.rstorrent.bootstrap.ui.LibraryGroupSelection
@@ -1612,6 +1614,113 @@ class ProductNavigationTest {
 
         compose.onNodeWithText("That torrent is no longer available.").assertIsDisplayed()
         assertEquals(listOf(8L), consumed)
+    }
+
+    @Test
+    fun notificationNavigationWaitsForTheReboundSessionsTorrentList() {
+        val consumed = mutableListOf<Long>()
+        val torrent = torrent()
+        val model = ProductUiModel(Dispatchers.Unconfined)
+        // The screen keeps the list of a service that has stopped. A torrent
+        // was added behind it, and its notification opens the app.
+        model.follow(
+            MutableStateFlow(ProductState(ready = true, torrentListLoaded = true)),
+            connected = true,
+        )
+        model.follow(null, connected = false)
+        compose.setContent {
+            ProductApp(
+                service = null,
+                onSelectStorage = {},
+                onBrowseTorrent = {},
+                notificationsGranted = true,
+                onRequestNotifications = {},
+                onOpenNotificationSettings = {},
+                themeMode = ProductThemeMode.LIGHT,
+                dynamicColor = false,
+                onThemeMode = {},
+                onDynamicColor = {},
+                notificationNavigation =
+                    ProductNotificationNavigation.Torrent(9L, torrent.torrentId),
+                onNotificationNavigationConsumed = { consumed += it },
+                model = model,
+            )
+        }
+        compose.waitForIdle()
+        assertEquals(emptyList<Long>(), consumed)
+
+        // Bound again; the rate stream answers before the torrent list.
+        val rebound = MutableStateFlow(ProductState())
+        model.follow(rebound, connected = true)
+        rebound.value = ProductState(ready = true)
+        compose.waitForIdle()
+        assertEquals(emptyList<Long>(), consumed)
+        compose
+            .onAllNodesWithText("That torrent is no longer available.")
+            .assertCountEquals(0)
+
+        rebound.value =
+            ProductState(
+                ready = true,
+                torrents = mapOf(torrent.torrentId to torrent),
+                torrentListLoaded = true,
+            )
+        awaitDisplayed("Info hash (v1)")
+        assertEquals(listOf(9L), consumed)
+        model.close()
+    }
+
+    @Test
+    fun removalIsNotOfferedOrPresentedAsDoneWithoutAService() {
+        val torrent = torrent()
+        val model = ProductUiModel(Dispatchers.Unconfined)
+        val session =
+            MutableStateFlow(
+                ProductState(
+                    ready = true,
+                    storageRootReady = true,
+                    storageRootChecking = false,
+                    torrents = mapOf(torrent.torrentId to torrent),
+                    torrentListLoaded = true,
+                ),
+            )
+        // The activity stopped and unbound; the screen keeps its rows.
+        model.follow(session, connected = true)
+        model.follow(null, connected = false)
+        compose.setContent {
+            ProductApp(
+                service = null,
+                onSelectStorage = {},
+                onBrowseTorrent = {},
+                notificationsGranted = true,
+                onRequestNotifications = {},
+                onOpenNotificationSettings = {},
+                themeMode = ProductThemeMode.LIGHT,
+                dynamicColor = false,
+                onThemeMode = {},
+                onDynamicColor = {},
+                model = model,
+            )
+        }
+
+        compose.onNodeWithText("Fixture torrent").performSemanticsAction(SemanticsActions.OnClick)
+        awaitDisplayed("Info hash (v1)")
+        compose
+            .onNodeWithContentDescription("More options")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("Remove").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("Keep data").assertIsNotEnabled()
+        compose.onNodeWithText("Delete data").assertIsNotEnabled()
+
+        // Reported as bound, yet nothing takes the command: the removal is
+        // not presented as done, so its dialog and the detail stay.
+        model.follow(session, connected = true)
+        compose.onNodeWithText("Keep data").assertIsEnabled()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.onNodeWithText("Keep data").assertIsDisplayed()
+        compose.onAllNodesWithText("Info hash (v1)").assertCountEquals(1)
+        model.close()
     }
 
     @Test

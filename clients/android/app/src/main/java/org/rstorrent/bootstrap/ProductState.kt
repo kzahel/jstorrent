@@ -263,6 +263,13 @@ data class ProductState(
      * Leases do not survive that, so screens key their requests on it.
      */
     val presentationGeneration: Long = 0L,
+    /**
+     * The torrent list stream has delivered its snapshot, so [torrents] is
+     * the session's list and not merely empty so far. [ready] is not enough:
+     * any stream sets it, and rates can arrive before the list. Replacing
+     * the whole state with the profile clears it.
+     */
+    val torrentListLoaded: Boolean = false,
 )
 
 data class ProductDataResetFailureState(
@@ -394,6 +401,7 @@ internal object ProductStateReducer {
                     clientSettings = snapshot.clientSettings,
                     clientSettingsDraft = clientDraft,
                     torrentSettingsDraft = torrentDraft,
+                    torrentListLoaded = true,
                 )
             }
             is ViewSnapshot.Torrent -> {

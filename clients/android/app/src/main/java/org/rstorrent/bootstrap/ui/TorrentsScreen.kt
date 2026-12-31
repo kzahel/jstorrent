@@ -120,7 +120,8 @@ internal fun TorrentsScreen(
     onSelectStorage: () -> Unit,
     onRepairStorage: (String) -> Unit,
     onOpenTorrent: (String) -> Unit,
-    onAddMagnet: (String, Boolean) -> Unit,
+    /** Returns whether the add was sent; a dropped one keeps the dialog open. */
+    onAddMagnet: (String, Boolean) -> Boolean,
     onBrowseTorrent: () -> Unit,
     onAddTestTorrents: ((List<TestTorrent>) -> Unit)?,
     onPause: (String) -> Unit,
@@ -132,8 +133,9 @@ internal fun TorrentsScreen(
     onCopyShareLink: (String) -> Unit,
     onShareLink: (String) -> Unit,
     onShowQrCode: (String) -> Unit,
-    onArchive: (List<String>) -> Unit,
-    onRestore: (List<String>) -> Unit,
+    /** These return whether the command was sent; a dropped one keeps the selection. */
+    onArchive: (List<String>) -> Boolean,
+    onRestore: (List<String>) -> Boolean,
     onRemove: (Set<String>) -> Unit,
     onSpeed: () -> Unit,
     onDht: () -> Unit,
@@ -153,14 +155,20 @@ internal fun TorrentsScreen(
     // Rates, diagnostics and piece activity are not in these slices, so their
     // ticks do not recompose this screen (Tactical 406).
     val state by model.torrentsChrome.collect()
+    // False for the moment between returning to the app and its service
+    // being bound again, when a command would be dropped.
+    val actionable by model.actionable.collect()
+    // A tab whose list is not derived yet starts with a pending placeholder;
+    // the rows follow from the derivation thread, never sorted here.
     val list by remember(model, filter, sort) { model.torrentList(filter, sort) }.collect()
     val torrents = list.rows
     // Selection follows the visible tab: rows that leave it (for example after
     // archiving) drop out, and the selected rows keep their list order.
     val selectedTorrents = remember(torrents, selection) { torrents.filter { it.torrentId in selection } }
-    LaunchedEffect(selectedTorrents.size, selection.size, state.ready) {
-        // Skip while the torrent list is not loaded so a reconnect keeps the selection.
-        if (state.ready && selectedTorrents.size != selection.size) {
+    LaunchedEffect(selectedTorrents.size, selection.size, state.ready, list.pending) {
+        // Skip while the torrent list is not loaded so a reconnect keeps the
+        // selection, and while the rows are a placeholder for the same reason.
+        if (state.ready && !list.pending && selectedTorrents.size != selection.size) {
             onSelectionChange(selectedTorrents.mapTo(mutableSetOf(), TorrentView::torrentId))
         }
     }
@@ -253,16 +261,11 @@ internal fun TorrentsScreen(
                 SelectionBottomBar(
                     selected = selectedTorrents,
                     archivedTab = filter == TorrentFilter.ARCHIVED,
+                    enabled = actionable,
                     onResume = { it.forEach(onResume) },
                     onPause = { it.forEach(onPause) },
-                    onArchive = {
-                        onArchive(it)
-                        onSelectionChange(emptySet())
-                    },
-                    onRestore = {
-                        onRestore(it)
-                        onSelectionChange(emptySet())
-                    },
+                    onArchive = { if (onArchive(it)) onSelectionChange(emptySet()) },
+                    onRestore = { if (onRestore(it)) onSelectionChange(emptySet()) },
                     onRemove = { onRemove(it.toSet()) },
                     onMoveTop = onMoveTop,
                     onMoveBottom = onMoveBottom,
@@ -404,7 +407,8 @@ internal fun TorrentsScreen(
                         }
                     }
                 }
-                if (torrents.isEmpty() && !state.checkingStorage) {
+                // A pending placeholder with no rows is not an empty tab.
+                if (torrents.isEmpty() && !list.pending && !state.checkingStorage) {
                     item("empty") {
                         EmptyTorrents(
                             filter = filter,
@@ -445,11 +449,10 @@ internal fun TorrentsScreen(
     if (addOpen) {
         AddTorrentDialog(
             // Adds made before a usable folder exists wait in the intake dialog.
-            enabled = state.ready,
+            enabled = state.ready && actionable,
             onDismiss = { addOpen = false },
             onAddMagnet = { magnet, chooseFiles ->
-                onAddMagnet(magnet, chooseFiles)
-                addOpen = false
+                if (onAddMagnet(magnet, chooseFiles)) addOpen = false
             },
             onBrowse = {
                 addOpen = false
@@ -835,6 +838,8 @@ internal fun SelectionTopBar(
 private fun SelectionBottomBar(
     selected: List<TorrentView>,
     archivedTab: Boolean,
+    /** False while a command has nowhere to go; every action is then disabled. */
+    enabled: Boolean,
     onResume: (List<String>) -> Unit,
     onPause: (List<String>) -> Unit,
     onArchive: (List<String>) -> Unit,
@@ -852,7 +857,7 @@ private fun SelectionBottomBar(
     @Composable
     fun RowScope.Action(icon: ImageVector, @StringRes label: Int, action: TorrentAction, run: (List<String>) -> Unit) {
         val targets = selected.targetsFor(action)
-        SelectionBarButton(icon, stringResource(label), enabled = targets.isNotEmpty()) { run(targets) }
+        SelectionBarButton(icon, stringResource(label), enabled = enabled && targets.isNotEmpty()) { run(targets) }
     }
     BottomAppBar {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -874,14 +879,15 @@ private fun SelectionBottomBar(
             @Composable
             fun SheetAction(icon: ImageVector, label: String, action: TorrentAction, run: (List<String>) -> Unit) {
                 val targets = selected.targetsFor(action)
+                val offered = enabled && targets.isNotEmpty()
                 ListItem(
                     headlineContent = { Text(label) },
                     leadingContent = { Icon(icon, contentDescription = null) },
                     modifier =
-                        Modifier.clickable(enabled = targets.isNotEmpty()) {
+                        Modifier.clickable(enabled = offered) {
                             moreOpen = false
                             run(targets)
-                        }.alpha(if (targets.isEmpty()) 0.38f else 1f),
+                        }.alpha(if (offered) 1f else 0.38f),
                 )
             }
             if (!archivedTab) {

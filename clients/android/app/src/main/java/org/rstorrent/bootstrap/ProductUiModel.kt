@@ -38,25 +38,52 @@ import org.rstorrent.session.uniffi.StorageRootSnapshot
 import org.rstorrent.session.uniffi.StorageSettingsSnapshot
 import org.rstorrent.session.uniffi.TorrentView
 
-/** The state the UI presents and whether a service is bound behind it. */
+/** The state the UI presents and where it stands against its source. */
 internal data class ProductUiInput(
     val state: ProductState = ProductState(),
+    /** A service is bound. */
     val connected: Boolean = false,
-)
+    /**
+     * [state] was delivered by the source now followed. False while the state
+     * is one kept from an earlier source: none is followed, or the new one has
+     * not loaded yet.
+     */
+    val current: Boolean = false,
+    /** The source is a fixed state that no service stands behind, as in a test. */
+    val fixed: Boolean = false,
+) {
+    /**
+     * [state] has its torrent list, so a torrent missing from it is gone and
+     * not merely unloaded. A fixed state is whole as soon as it is ready.
+     */
+    val torrentsLoaded: Boolean
+        get() = if (fixed) state.ready else state.torrentListLoaded
+
+    /** The torrent list shown is the loaded one of the source now followed. */
+    val sessionLoaded: Boolean
+        get() = current && torrentsLoaded
+
+    /** A command has somewhere to go: a bound service, or a fixed state's own callbacks. */
+    val actionable: Boolean
+        get() = connected || fixed
+}
 
 /**
- * One narrow view of the presented state. [current] is computed where it is
- * read, so a screen's first frame is never stale. [updates] derives later
- * values off the main thread and drops the ones that do not change the slice,
- * so a screen recomposes only for the fields it shows.
+ * One narrow view of the presented state. [current] is the value for a
+ * screen's first frame. It is computed where it is read unless the slice gives
+ * a cheaper [initial] value, as a list that would otherwise be sorted on the
+ * main thread does. [updates] derives later values off the main thread and
+ * drops the ones that do not change the slice, so a screen recomposes only for
+ * the fields it shows.
  */
 class ProductSlice<T> internal constructor(
     private val input: StateFlow<ProductUiInput>,
     derivation: CoroutineDispatcher,
+    private val initial: ((ProductUiInput) -> T)? = null,
     private val selector: (ProductUiInput) -> T,
 ) {
     val current: T
-        get() = selector(input.value)
+        get() = (initial ?: selector)(input.value)
 
     val updates: Flow<T> =
         input.map(selector).distinctUntilChanged().let {
@@ -140,6 +167,12 @@ data class ProductTorrentListSlice(
     val total: Int = 0,
     /** Some torrent would show in the All tab. */
     val anyUnarchived: Boolean = false,
+    /**
+     * These rows are a placeholder while the current list is being derived:
+     * the rows this tab last showed, or none. An empty placeholder does not
+     * mean the tab is empty.
+     */
+    val pending: Boolean = false,
 )
 
 /** One torrent's detail screen header. */
@@ -227,6 +260,12 @@ private class Memo<K, V>(private val compute: (K) -> V) {
         last?.let { if (it.key === key) return it.value }
         return compute(key).also { last = Entry(key, it) }
     }
+
+    /** The result for [key] when it is the one remembered; never computes. */
+    fun remembered(key: K): V? = last?.let { if (it.key === key) it.value else null }
+
+    /** The last result, for whatever input it was. */
+    fun latest(): V? = last?.value
 }
 
 /**
@@ -235,9 +274,11 @@ private class Memo<K, V>(private val compute: (K) -> V) {
  * The activity unbinds its service whenever it stops, and may return to a
  * service that is still starting. This model outlives both: it keeps the last
  * presented state while no service is bound, and while a newly bound service
- * has nothing to show yet, so returning to the app does not blank the screen
- * or lose a scroll position. [ProductShellSlice.connected] reports whether a
- * service is bound.
+ * has not loaded its torrent list, so returning to the app does not blank the
+ * screen or lose a scroll position. [ProductShellSlice.connected] reports
+ * whether a service is bound, and [sessionLoaded] whether the list shown is
+ * the bound service's own. A command sent while none is bound is dropped and
+ * [act] says so.
  *
  * Screens read [ProductSlice]s instead of the whole state, so an engine tick
  * recomposes only the screens that show what changed.
@@ -274,12 +315,19 @@ class ProductUiModel internal constructor(
     }
 
     /**
-     * Follows [source] as the presented state. [connected] is false for a
-     * source that no service stands behind, such as a fixed state in a test.
+     * Follows a fixed state that no service stands behind, as a test or a
+     * preview gives. It is whole once ready, and its commands go to the
+     * callbacks the caller supplied.
      */
+    internal fun followFixed(source: StateFlow<ProductState>) {
+        follow(source, connected = false, fixed = true)
+    }
+
+    /** Follows [source] as the presented state; [connected] says a service is bound. */
     internal fun follow(
         source: StateFlow<ProductState>?,
         connected: Boolean,
+        fixed: Boolean = false,
     ) {
         val token =
             synchronized(ownership) {
@@ -287,7 +335,7 @@ class ProductUiModel internal constructor(
                 following = null
                 attachment += 1
                 holdingEarlierState = source != null && presentedLoaded
-                input.update { it.copy(connected = connected) }
+                input.update { it.copy(connected = connected, current = false, fixed = fixed) }
                 attachment
             }
         if (source == null) return
@@ -308,17 +356,27 @@ class ProductUiModel internal constructor(
             if (token != attachment) return
             // A stopped service has nothing more to say; the activity rebinds.
             if (fresh.serviceStopped) return
-            if (holdingEarlierState && fresh.startingWithNothingToShow) return
+            val loaded = if (input.value.fixed) fresh.ready else fresh.torrentListLoaded
+            if (holdingEarlierState && !loaded && fresh.hasNothingToReport) return
             holdingEarlierState = false
-            if (fresh.ready) presentedLoaded = true
-            input.update { it.copy(state = fresh) }
+            if (loaded) presentedLoaded = true
+            input.update { it.copy(state = fresh, current = true) }
         }
     }
 
-    /** Runs [action] on the bound service, or drops it when none is bound. */
-    inline fun act(action: ProductEngineService.() -> Unit) {
-        service.value?.action()
+    /**
+     * Runs [action] on the bound service. Returns false when none is bound
+     * and the command was dropped, so the caller must not present it as done.
+     */
+    inline fun act(action: ProductEngineService.() -> Unit): Boolean {
+        val bound = service.value ?: return false
+        bound.action()
+        return true
     }
+
+    /** The presented state is a fixed one; see [followFixed]. */
+    internal val presentsFixedState: Boolean
+        get() = input.value.fixed
 
     /** Torrents in the session that allow [action], at the time of the call. */
     internal fun targetsFor(action: TorrentAction): List<String> = state.torrents.values.targetsFor(action)
@@ -338,6 +396,9 @@ class ProductUiModel internal constructor(
     private fun <T> connectedSlice(selector: (ProductState, Boolean) -> T): ProductSlice<T> =
         ProductSlice(input, derivation) { selector(it.state, it.connected) }
 
+    private fun <T> inputSlice(selector: (ProductUiInput) -> T): ProductSlice<T> =
+        ProductSlice(input, derivation, selector = selector)
+
     /**
      * Advances when a data reset replaces the presentation repository, whose
      * leases do not survive it.
@@ -348,6 +409,19 @@ class ProductUiModel internal constructor(
 
     /** A service is bound; false while the activity is stopped or reconnecting. */
     val connected: ProductSlice<Boolean> = connectedSlice { _, connected -> connected }
+
+    /**
+     * The torrent list shown is the loaded one of the bound service, not one
+     * kept from before a rebind. Navigation that looks a torrent up waits for
+     * this, so a target is never judged missing against a retained list.
+     */
+    val sessionLoaded: ProductSlice<Boolean> = inputSlice { it.sessionLoaded }
+
+    /**
+     * A command can be carried out now. False while no service is bound, when
+     * [act] would drop it; the screens disable what they could not do.
+     */
+    val actionable: ProductSlice<Boolean> = inputSlice { it.actionable }
 
     /** The add from another app that is waiting for an answer, if any. */
     val externalIntakeId: ProductSlice<Long?> = slice { it.externalIntake?.intakeId }
@@ -473,6 +547,12 @@ class ProductUiModel internal constructor(
     /**
      * The rows of one tab in one order. Each list is derived once per torrent
      * list update and kept, so returning to a tab does not sort again.
+     *
+     * Filtering and sorting never run where the slice is read. When the tab's
+     * list is not the remembered one, the first frame gets a
+     * [pending][ProductTorrentListSlice.pending] placeholder and the list
+     * follows from the derivation thread. Inline derivation, as a fixed state
+     * uses, has no other thread and derives in place.
      */
     fun torrentList(
         filter: TorrentFilter,
@@ -488,15 +568,29 @@ class ProductUiModel internal constructor(
                             anyUnarchived = torrents.values.any { !it.archived },
                         )
                     }
-                slice { rows(it.torrents) }
+                val placeholder: ((ProductUiInput) -> ProductTorrentListSlice)? =
+                    if (derivation == Dispatchers.Unconfined) {
+                        null
+                    } else {
+                        { input ->
+                            val torrents = input.state.torrents
+                            rows.remembered(torrents)
+                                ?: rows.latest()?.copy(total = torrents.size, pending = true)
+                                ?: ProductTorrentListSlice(total = torrents.size, pending = true)
+                        }
+                    }
+                ProductSlice(input, derivation, placeholder) { rows(it.state.torrents) }
             }
         }
 
     fun torrent(torrentId: String): ProductSlice<ProductTorrentSlice> =
-        slice { state ->
+        inputSlice { input ->
+            val state = input.state
             ProductTorrentSlice(
                 torrent = state.presentedTorrent(state.torrents[torrentId]),
-                gone = state.ready && torrentId !in state.torrents,
+                // Only a loaded list can say so: rates can make a session
+                // ready before its torrents arrive.
+                gone = input.torrentsLoaded && torrentId !in state.torrents,
             )
         }
 
@@ -619,6 +713,6 @@ class ProductUiModel internal constructor(
 private val TorrentView.pendingPosition: UInt
     get() = pendingFileSelectionPosition ?: UInt.MAX_VALUE
 
-/** A service that is still opening its profile and has reported nothing else. */
-private val ProductState.startingWithNothingToShow: Boolean
-    get() = !ready && error == null && catalogRecovery == null && dataReset == null
+/** No failure, recovery or reset that must be shown ahead of a loaded list. */
+private val ProductState.hasNothingToReport: Boolean
+    get() = error == null && catalogRecovery == null && dataReset == null

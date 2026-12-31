@@ -251,6 +251,122 @@ class ProductStateReducerTest {
     }
 
     @Test
+    fun serviceDraftCaptureExpectsTheLatestRevisionAfterAStorageOnlyPatch() {
+        var state =
+            ProductStateReducer.reduce(
+                ProductState(),
+                update(
+                    "1",
+                    "0",
+                    "0",
+                    ViewUpdatePayload.Snapshot(
+                        ViewSnapshot.TorrentList(emptyList(), storage(), clientSettings()),
+                    ),
+                ),
+            )
+        assertEquals("0", state.clientSettingsDraft.authorityRevision)
+
+        // A storage change advances the host and does not resend the client
+        // settings, so the draft still holds the revision that stated them.
+        state =
+            ProductStateReducer.reduce(
+                state,
+                update(
+                    "2",
+                    "0",
+                    "1",
+                    ViewUpdatePayload.Patch(
+                        ViewPatch.TorrentList(emptyList(), emptyList(), emptyList(), storage(), null),
+                    ),
+                ),
+            )
+        assertEquals("0", state.clientSettingsDraft.authorityRevision)
+        assertEquals("1", state.latestDurableRevision())
+
+        val dhtEnabled = state.clientSettings!!.configured.dhtEnabled
+        val draft =
+            state.clientSettingsDraft.edit(
+                mapOf<ClientSettingsField, Any>(ClientSettingsField.DHT_ENABLED to !dhtEnabled),
+            )
+        val captured = captureSettingsDraftRequest(draft, state.latestDurableRevision())
+
+        // The host is at 1 and would refuse a command that expects 0.
+        assertEquals("client-settings", captured.request?.resourceKey)
+        assertEquals("1", captured.request?.expectedRevision)
+        assertEquals(!dhtEnabled, captured.request?.values?.get(ClientSettingsField.DHT_ENABLED))
+        assertEquals("0", captureSettingsDraftRequest(draft).request?.expectedRevision)
+
+        // The receipt and the resent settings converge the draft as before.
+        val settled =
+            captured.draft
+                .accepted("client-settings", "2")
+                .authority(
+                    "client-settings",
+                    "2",
+                    draft.authority + (ClientSettingsField.DHT_ENABLED to !dhtEnabled),
+                )
+        assertEquals(emptyMap<ClientSettingsField, Any>(), settled.overlays)
+        assertEquals(null, settled.submission)
+    }
+
+    @Test
+    fun serviceDraftCaptureSendsNothingBeforeTheSettingsAreKnown() {
+        val unknown = SettingsDraftState<ClientSettingsField>()
+
+        assertEquals(null, captureSettingsDraftRequest(unknown, "1").request)
+
+        val known =
+            unknown
+                .authority("client-settings", "0", mapOf<ClientSettingsField, Any>(ClientSettingsField.DHT_ENABLED to true))
+                .edit(mapOf<ClientSettingsField, Any>(ClientSettingsField.DHT_ENABLED to false))
+        assertEquals(null, captureSettingsDraftRequest(known, null).request)
+        assertEquals("7", captureSettingsDraftRequest(known, "7").request?.expectedRevision)
+    }
+
+    @Test
+    fun anyStreamMakesTheStateReadyButOnlyTheTorrentListLoadsIt() {
+        // Another stream can answer first; its state has no torrents yet.
+        var state =
+            ProductStateReducer.reduce(
+                ProductState(),
+                update("1", "0", "0", diagnosticsSnapshot(emptyList())).copy(streamId = "logs"),
+            )
+        assertTrue(state.ready)
+        assertFalse(state.torrentListLoaded)
+
+        state =
+            ProductStateReducer.reduce(
+                state,
+                update(
+                    "1",
+                    "0",
+                    "0",
+                    ViewUpdatePayload.Snapshot(
+                        ViewSnapshot.TorrentList(emptyList(), storage(), clientSettings()),
+                    ),
+                ),
+            )
+        assertTrue(state.torrentListLoaded)
+        assertTrue(state.torrents.isEmpty())
+
+        // Later patches, and losing the stream, keep it loaded.
+        state =
+            ProductStateReducer.reduce(
+                state,
+                update(
+                    "2",
+                    "0",
+                    "1",
+                    ViewUpdatePayload.Patch(
+                        ViewPatch.TorrentList(emptyList(), emptyList(), emptyList(), null, null),
+                    ),
+                ),
+            )
+        state = ProductStateReducer.retireStream(state, "stream-1")
+        assertTrue(state.torrentListLoaded)
+    }
+
+    @Test
     fun settingsDraftReportsConflictFailureIdentityAndOpaqueRevisions() {
         var draft =
             SettingsDraftState<ClientSettingsField>().authority(

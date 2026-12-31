@@ -1,6 +1,7 @@
 package org.rstorrent.bootstrap
 
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
@@ -183,6 +184,187 @@ class ProductUiModelTest {
         // After that the service is followed exactly, also when it stops being ready.
         restarted.update { it.copy(ready = false) }
         assertFalse(model.shell.current.ready)
+    }
+
+    @Test
+    fun aRestartedServicesRatesDoNotUnmaskTheRetainedTorrents() {
+        model.follow(MutableStateFlow(loaded(listOf(torrent("a"), torrent("b")))), connected = true)
+        val rows = record(model.torrentList(TorrentFilter.ALL, TorrentSort.STABLE))
+        val detail = record(model.torrent("a"))
+        model.follow(null, connected = false)
+
+        // The restarted service's rate stream answers before its torrent
+        // list: the state is ready and has no torrents yet.
+        val restarted = MutableStateFlow(ProductState())
+        model.follow(restarted, connected = true)
+        restarted.update { it.copy(ready = true, currentRates = rates("4096", "0")) }
+
+        assertEquals(listOf("a", "b"), rows.last().ids())
+        assertEquals(1, rows.size)
+        assertFalse(detail.last().gone)
+        assertEquals("a", detail.last().torrent?.torrentId)
+        assertNull(model.status.current.downloadRate)
+        assertFalse(model.sessionLoaded.current)
+
+        // Its list arrives without "a": only now is that torrent gone.
+        restarted.update {
+            it.copy(torrents = mapOf("b" to torrent("b")), torrentListLoaded = true)
+        }
+        assertEquals(listOf("b"), rows.last().ids())
+        assertTrue(detail.last().gone)
+        assertEquals("4096", model.status.current.downloadRate)
+        assertTrue(model.sessionLoaded.current)
+    }
+
+    @Test
+    fun aTorrentIsNotGoneBeforeTheTorrentListHasLoaded() {
+        // A first service is ready as soon as any stream answers.
+        val starting = MutableStateFlow(ProductState(ready = true, currentRates = rates("1", "1")))
+        model.follow(starting, connected = true)
+        val detail = model.torrent("a")
+        assertTrue(model.ready.current)
+        assertFalse(detail.current.gone)
+        assertFalse(model.sessionLoaded.current)
+
+        starting.update { it.copy(torrentListLoaded = true) }
+        assertTrue(detail.current.gone)
+        assertTrue(model.sessionLoaded.current)
+    }
+
+    @Test
+    fun aFixedStateIsLoadedAsSoonAsItIsReady() {
+        // A test builds its state directly and never sets the loaded flag.
+        val fixed = MutableStateFlow(ProductState(ready = true, torrents = mapOf("a" to torrent("a"))))
+        model.followFixed(fixed)
+
+        assertTrue(model.sessionLoaded.current)
+        assertFalse(model.torrent("a").current.gone)
+        assertTrue(model.torrent("missing").current.gone)
+        assertFalse(model.connected.current)
+
+        fixed.update { it.copy(ready = false) }
+        assertFalse(model.sessionLoaded.current)
+        assertFalse(model.torrent("missing").current.gone)
+    }
+
+    @Test
+    fun theSessionIsLoadedOnlyFromTheSourceNowFollowed() {
+        val service = MutableStateFlow(loaded(listOf(torrent("a"))))
+        model.follow(service, connected = true)
+        val sessionLoaded = record(model.sessionLoaded)
+        assertTrue(model.sessionLoaded.current)
+
+        // Unbound: the list shown is a kept one, whatever it holds.
+        model.follow(null, connected = false)
+        assertFalse(model.sessionLoaded.current)
+        assertTrue(model.state.torrentListLoaded)
+
+        // Bound to a restarted service that has not loaded: still the kept list.
+        val restarted = MutableStateFlow(ProductState())
+        model.follow(restarted, connected = true)
+        assertTrue(model.connected.current)
+        assertFalse(model.sessionLoaded.current)
+        assertEquals(setOf("a"), model.state.torrents.keys)
+
+        restarted.value = loaded(listOf(torrent("b")))
+        assertTrue(model.sessionLoaded.current)
+        assertEquals(setOf("b"), model.state.torrents.keys)
+
+        // Returning to a service that is still running is loaded at once.
+        model.follow(null, connected = false)
+        model.follow(restarted, connected = true)
+        assertTrue(model.sessionLoaded.current)
+        assertEquals(listOf(true, false, true, false, true), sessionLoaded)
+    }
+
+    @Test
+    fun aCommandWithNoBoundServiceIsDroppedAndSaysSo() {
+        model.follow(MutableStateFlow(loaded(listOf(torrent("a")))), connected = true)
+        val actionable = record(model.actionable)
+        assertTrue(model.actionable.current)
+
+        // The activity stopped: the screen keeps its rows and has no service.
+        model.attach(null)
+        var ran = false
+        val sent = model.act { ran = true }
+
+        assertFalse(sent)
+        assertFalse(ran)
+        assertFalse(model.actionable.current)
+        assertFalse(model.presentsFixedState)
+        assertEquals(listOf("a"), model.torrentList(TorrentFilter.ALL, TorrentSort.STABLE).current.ids())
+        assertEquals(listOf(true, false), actionable)
+    }
+
+    @Test
+    fun aFixedStateOffersItsCommandsThoughNoServiceTakesThem() {
+        model.followFixed(MutableStateFlow(loaded(listOf(torrent("a")))))
+
+        // The caller's own callbacks carry the command, so it is offered.
+        assertTrue(model.actionable.current)
+        assertTrue(model.presentsFixedState)
+        assertFalse(model.act { error("no service is bound") })
+    }
+
+    @Test
+    fun aTabNotYetDerivedIsNeverSortedWhereItIsRead() {
+        val busy = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        val background = ProductUiModel(executor.asCoroutineDispatcher())
+        try {
+            val torrents = List(500) { torrent("t$it", name = "Torrent ${(it * 7919) % 500}") }
+            val source = MutableStateFlow(loaded(torrents))
+            background.follow(source, connected = true)
+            // Hold the derivation thread so only this thread could derive.
+            executor.execute { busy.await() }
+
+            val byName = background.torrentList(TorrentFilter.ALL, TorrentSort.NAME)
+            val first = byName.current
+            assertTrue(first.pending)
+            assertTrue(first.rows.isEmpty())
+            assertEquals(500, first.total)
+
+            busy.countDown()
+            val derived = runBlocking { withTimeout(10_000) { byName.updates.first() } }
+            assertFalse(derived.pending)
+            assertEquals(referenceOrder(torrents, TorrentFilter.ALL, TorrentSort.NAME), derived.ids())
+
+            // Derived once, the tab is read from the cache and is not pending.
+            assertSame(derived, byName.current)
+
+            // After the torrents change the tab shows its last rows, marked
+            // pending, until the derivation thread has the new ones.
+            source.update { it.copy(torrents = it.torrents + ("new" to torrent("new", name = "A"))) }
+            // Nothing collects the tab now, so nothing derives the new rows.
+            val deadline = System.nanoTime() + 10_000_000_000L
+            while (background.state.torrents.size != 501) {
+                assertTrue(System.nanoTime() < deadline)
+                Thread.sleep(1)
+            }
+            val stale = byName.current
+            assertTrue(stale.pending)
+            assertSame(derived.rows, stale.rows)
+            assertEquals(501, stale.total)
+            val next = runBlocking { withTimeout(10_000) { byName.updates.first() } }
+            assertFalse(next.pending)
+            assertEquals("new", next.rows.first().torrentId)
+            assertEquals(501, next.rows.size)
+        } finally {
+            busy.countDown()
+            background.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun inlineDerivationSortsWhereItIsReadSoAFixedStateIsWholeAtOnce() {
+        val torrents = listOf(torrent("b", name = "beta"), torrent("a", name = "alpha"))
+        model.followFixed(MutableStateFlow(loaded(torrents)))
+
+        val first = model.torrentList(TorrentFilter.ALL, TorrentSort.NAME).current
+
+        assertFalse(first.pending)
+        assertEquals(listOf("a", "b"), first.ids())
     }
 
     @Test
@@ -411,12 +593,14 @@ class ProductUiModelTest {
 
     private fun ProductTorrentListSlice.ids(): List<String> = rows.map(TorrentView::torrentId)
 
+    /** What a service presents once its torrent list snapshot has arrived. */
     private fun loaded(torrents: List<TorrentView>) =
         ProductState(
             ready = true,
             storageRootReady = true,
             storageRootChecking = false,
             torrents = torrents.associateBy(TorrentView::torrentId),
+            torrentListLoaded = true,
         )
 
     /** The order the screen has always shown, written the plain way. */
