@@ -37,6 +37,7 @@ def check_manifest(text, version, code):
     assert sdk.get(ANDROID + 'minSdkVersion') == '28', 'Wrong minimum SDK'
     app = root.find('application')
     assert app.get(ANDROID + 'debuggable', 'false') == 'false', 'Debuggable release'
+    assert app.find('profileable') is None, 'Profileable release'
     launchers = []
     for component in app:
         for intent in component.findall('intent-filter'):
@@ -53,6 +54,16 @@ def check_manifest(text, version, code):
     for item in app.iter():
         name = item.get(ANDROID + 'name', '')
         assert not name.endswith(('CommandReceiver', 'ProductTestReceiver')), 'Diagnostic receiver in release'
+
+
+def check_baseline_profile(archive, prefix):
+    """Validate the ART headers in an open APK or AAB ZIP archive."""
+    for name, magic in (('baseline.prof', b'pro\0'), ('baseline.profm', b'prm\0')):
+        path = prefix + name
+        assert path in archive.namelist(), f'{path}: missing baseline profile asset'
+        with archive.open(path) as profile:
+            assert profile.read(len(magic)) == magic, f'{path}: invalid ART profile header'
+            assert profile.read(1), f'{path}: empty ART profile payload'
 
 
 def check_application_labels(apk_badging, bundle_manifest, bundle_resources):
@@ -158,9 +169,14 @@ def main():
     assert 'PAGE_ALIGNMENT_16K' in config, 'AAB must request 16 KiB ZIP alignment'
     run('java', '-jar', args.bundletool, 'validate', f'--bundle={aab}')
     native = []
-    for archive, prefix in ((apk, 'lib/'), (aab, 'base/lib/')):
+    for archive, prefix, profile_prefix in (
+        (apk, 'lib/', 'assets/dexopt/'),
+        # AGP writes the AAB profiles as metadata for bundletool and Play.
+        (aab, 'base/lib/', 'BUNDLE-METADATA/com.android.tools.build.profiles/'),
+    ):
         notices.inspect(archive, 'release')
         with zipfile.ZipFile(archive) as z:
+            check_baseline_profile(z, profile_prefix)
             libs = {n[len(prefix):]: z.read(n) for n in z.namelist() if n.startswith(prefix) and n.endswith('.so')}
             assert {n.split('/')[0] for n in libs} == {'arm64-v8a', 'x86_64'}, 'Unexpected packaged ABIs'
             for abi in ('arm64-v8a', 'x86_64'):
@@ -175,7 +191,7 @@ def main():
             path = SYMBOLS.format(abi=abi)
             check_native_symbols(native[1][f'{abi}/librstorrent_android.so'],
                                  z.read(path) if path in names else None, abi)
-    print(f'Validated {version} ({code}): signed APK/AAB, JSTorrent manifest, both ABIs, 16 KiB ELF/ZIP alignment, matching native symbols')
+    print(f'Validated {version} ({code}): signed APK/AAB, JSTorrent manifest, ART baseline profiles, both ABIs, 16 KiB ELF/ZIP alignment, matching native symbols')
 
 
 if __name__ == '__main__':

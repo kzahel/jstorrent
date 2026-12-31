@@ -197,7 +197,7 @@ def maven_notices(graph, catalog):
 
 
 def generate(graph, output):
-    if graph.get('schema') != 1 or graph.get('variant') not in {'debug', 'release'}:
+    if graph.get('schema') != 1 or graph.get('variant') not in {'debug', 'release', 'benchmark'}:
         raise ValueError('unknown Android attribution variant/schema')
     catalog = json.loads((ROOT / 'distribution/licenses/android-sources.json').read_text())
     maven, maven_inventory = maven_notices(graph, catalog)

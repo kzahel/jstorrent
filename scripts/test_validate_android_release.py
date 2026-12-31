@@ -1,7 +1,9 @@
 import importlib.util
+import io
 from pathlib import Path
 import struct
 import unittest
+import zipfile
 
 spec = importlib.util.spec_from_file_location('validate_android', Path(__file__).with_name('validate-android-release.py'))
 validator = importlib.util.module_from_spec(spec)
@@ -20,10 +22,11 @@ class ArtifactTests(unittest.TestCase):
           </activity-alias>
         </application></manifest>'''
 
-    def test_rejects_bootstrap_debug_or_diagnostic_release(self):
+    def test_rejects_bootstrap_debug_profileable_or_diagnostic_release(self):
         validator.check_manifest(self.manifest, '0.1.0', 1)
         for text in (self.manifest.replace('com.jstorrent.app', 'org.rstorrent.bootstrap'),
                      self.manifest.replace('debuggable="false"', 'debuggable="true"'),
+                     self.manifest.replace('</application>', '<profileable android:shell="true"/></application>'),
                      self.manifest.replace('</application>',
                          '<receiver android:name="org.rstorrent.bootstrap.CommandReceiver"/></application>'),
                      self.manifest.replace('versionCode="1"', 'versionCode="2"')):
@@ -104,6 +107,39 @@ class ArtifactTests(unittest.TestCase):
         for dimensions in ([], [{'value': 'LANGUAGE'}], [{'value': 'LANGUAGE', 'negate': False}]):
             with self.subTest(dimensions=dimensions), self.assertRaises(AssertionError):
                 validator.check_language_packaging({'optimizations': {'splitsConfig': {'splitDimension': dimensions}}})
+
+
+class BaselineProfileTests(unittest.TestCase):
+    def check_profiles(self, prefix, profile=b'pro\x00010\0data', metadata=b'prm\x00002\0data'):
+        contents = io.BytesIO()
+        with zipfile.ZipFile(contents, 'w') as archive:
+            if profile is not None:
+                archive.writestr(prefix + 'baseline.prof', profile)
+            if metadata is not None:
+                archive.writestr(prefix + 'baseline.profm', metadata)
+        with zipfile.ZipFile(contents) as archive:
+            validator.check_baseline_profile(archive, prefix)
+
+    def test_profiles_in_apk_and_aab(self):
+        for prefix in ('assets/dexopt/', 'BUNDLE-METADATA/com.android.tools.build.profiles/'):
+            with self.subTest(prefix=prefix):
+                self.check_profiles(prefix)
+
+    def test_missing_profile(self):
+        for file in ('profile', 'metadata'):
+            with self.subTest(file=file), self.assertRaisesRegex(AssertionError, 'missing baseline profile'):
+                self.check_profiles('assets/dexopt/', **{file: None})
+
+    def test_bad_magic(self):
+        for file, magic in (('profile', b'prm\0'), ('metadata', b'pro\0')):
+            with self.subTest(file=file), self.assertRaisesRegex(AssertionError, 'invalid ART profile header'):
+                self.check_profiles('assets/dexopt/', **{file: magic + b'data'})
+
+    def test_empty_profile(self):
+        for file, magic in (('profile', b'pro\0'), ('metadata', b'prm\0')):
+            for contents, error in ((b'', 'invalid ART profile header'), (magic, 'empty ART profile payload')):
+                with self.subTest(file=file, contents=contents), self.assertRaisesRegex(AssertionError, error):
+                    self.check_profiles('assets/dexopt/', **{file: contents})
 
 
 if __name__ == '__main__':

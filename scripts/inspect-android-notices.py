@@ -59,7 +59,7 @@ def inspect(archive, expected_variant, export_directory=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, required=True)
-    parser.add_argument('--variant', choices=('debug', 'release'), required=True)
+    parser.add_argument('--variant', choices=('debug', 'release', 'benchmark'), required=True)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--export-notices', type=Path,
                         help='retain exact verified notice assets from the final archive')
