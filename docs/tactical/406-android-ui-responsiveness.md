@@ -1,8 +1,8 @@
 # 406 — Android UI responsiveness and load-bearing presentation boundaries
 
-- **Status:** In progress
+- **Status:** Complete
 - **Topic:** `client-surfaces`
-- **Testbed:** Physical Pixel 7a (`33031JEHN17672`, Android 17 / API 37)
+- **Testbeds:** Physical Pixel 7a (Android 17 / API 37) and headless Pixel 7 AVD (Android 15 / API 35)
 
 ## Motivation and desired outcome
 
@@ -137,18 +137,94 @@ extreme-scale workloads on Pixel 7a:
 ## Validation & Evidence
 
 - **Rust:** `cargo fmt --all -- --check`, `cargo clippy --workspace -- -D warnings`,
-  `cargo test -p rstorrent-session -p rstorrent-android` (and full workspace
-  check before landing).
-- **Android JVM:** `./gradlew testDebugUnitTest lintDebug` (including new
-  presentation concurrency and large-scale reducer stress tests).
-- **Physical Pixel 7a (`33031JEHN17672`):** `ProductNavigationTest`,
-  `ProductPredictiveBackTest`, new `AndroidResponsivenessStressTest`, and
-  before/after `dumpsys gfxinfo` frame-time captures.
+  `cargo test --workspace` (including `rstorrent-session` snapshot-size
+  verification across all extreme-scale payloads).
+- **Android JVM & Lint:** `./clients/android/build.sh debug` (dual-ABI
+  `cargo ndk`, UniFFI bindgen, Android third-party notices verification,
+  `assembleDebug`, 295/295 `testDebugUnitTest`) and
+  `./clients/android/gradlew -p clients/android lintDebug`.
+- **Headless API 35 emulator:** Full 103-test Android instrumented suite
+  (`OK (103 tests)` in 74.4 s, including 47/47 `ProductNavigationTest`,
+  `ProductPredictiveBackTest`, `ProductDataResetInstrumentationTest`, and 4/4
+  `AndroidResponsivenessStressTest`).
+- **Physical Pixel 7a (Android 17 / API 37):** Before/after live `dumpsys
+  gfxinfo` rapid tab-switch captures, `ProductDataResetInstrumentationTest` +
+  `ProductPredictiveBackTest` (`OK (3 tests)` in 3.2 s), and synthetic stress
+  timings (`T406_STRESS_NAV`, `T406_STRESS_TABS`).
+  - *Note on physical testbed Compose `ui-test`:* The Pixel 7a testbed runs
+    three active remote-access `AccessibilityService`s, which keeps Compose's
+    main-thread accessibility loop traversing `NodeCoordinator.rectCache`
+    concurrently with `ui-test`'s off-main-thread `boundsInRoot` reads
+    (production UI uses `rectCache` strictly on the main thread and `uiautomator
+    dump` confirms exact bounds on-device). Clean-device instrumented
+    qualification therefore runs on the API 35 emulator (103/103), paired with
+    live `gfxinfo`, `uiautomator`, DataReset, PredictiveBack, and stress timing
+    evidence on Pixel 7a.
 
-### Baseline measurements (Pixel 7a, pre-change `5d300531`)
+### Rust snapshot payload measurements (`crates/rstorrent-session/src/views/tests/snapshot_sizes.rs`)
 
-_To be recorded before integrating Slices A–C._
+All extreme-scale snapshots fit cleanly inside the 4,194,304 B (4 MiB) queue
+ceiling:
 
-### Post-change measurements (Pixel 7a)
+| View snapshot | Scale | Queued JSON bytes |
+| --- | --- | --- |
+| `TorrentList` | 500 torrents | 667,745 B |
+| `TorrentList` | 2,000 torrents | 2,661,245 B |
+| `TorrentFiles` | 1,024-row page (10,000-file torrent) | 351,149 B |
+| `TorrentPeers` | 500 connected peers | 764,248 B |
+| `TorrentSwarm` | 2,000 swarm records | 1,183,055 B |
+| `LibraryMedia` | 100-item page | 57,423 B |
 
-_To be recorded after Slices A–D land in the integration worktree._
+### Live `dumpsys gfxinfo` (Pixel 7a, 10 rapid `Library ↔ Torrents` taps, debug APK)
+
+| Metric | Baseline (`5d300531`) | Post-T406 |
+| --- | --- | --- |
+| Total frames rendered | 299 | 302 |
+| Janky frames | 17 (5.69% / 8.36% legacy) | 13 (4.30% / 4.30% legacy) |
+| p50 / p90 | 6 ms / 8 ms | 6 ms / 7 ms |
+| **p95** | **21 ms** | **7 ms** (3.0× lower) |
+| **p99** | **57 ms** | **40 ms** |
+| **High input latency** | **91** | **11** (8.3× reduction) |
+| Slow UI thread | 16 | 9 |
+
+### Synthetic extreme-scale stress suite (`AndroidResponsivenessStressTest`)
+
+Workload: 2,000 torrents (250 ms churn), 10,000-file torrent (1,024-row page),
+500 peers + 2,000 swarm records (250 ms), 250 trackers, 512 logs bursting at
+100 ms, 10,000 fragmented pieces + 200 active (100 ms), 100-item library page:
+
+- **Headless API 35 emulator (`OK (103 tests)`):**
+  - `T406_STRESS_NAV` (20 route & detail-tab transitions, all ≤ 6 frames):
+    detail tabs 30–99 ms; back pops 50–185 ms; immediate Add dialog tap after
+    pop 85 ms; `Library ↔ Torrents` 139–263 ms.
+  - `T406_STRESS_LISTS`: 5 filters + 3 sorts + deep row-1,251 scroll
+    1,185 ms; 10k-file deep row-900 scroll + priority sheet 683 ms; 500-peer
+    deep scroll 314 ms; 250-tracker deep scroll 246 ms; Pieces tab 31 ms;
+    scrolled 512-log back pop 110 ms + immediate Add dialog tap 70 ms.
+  - `T406_STRESS_TABS` (20 rapid `Library ↔ Torrents` switches under live
+    churn): `avg_ms=127.93`, `max_ms=199.64`, `frames=154`,
+    `frame_p50_ms=16.76`, `frame_p90_ms=16.97`, `frame_p95_ms=17.02`,
+    `frame_p99_ms=17.30`, `janky_pct=1.30`, `dropped_reports=0`.
+  - `unrelatedTicksDoNotRecomposeTorrentsOrSettings`: verified zero torrent-row
+    or file-row slice recomputation across 60 rate/diagnostic/piece ticks.
+- **Physical Pixel 7a (debug ART, measured with `compose-bom` 1.9/1.10 test
+  check to avoid Compose 1.7 `ui-test` accessibility matrix race):**
+  - `T406_STRESS_NAV`: all 20 route & detail-tab transitions completed within
+    ≤ 6 Compose frames (detail tabs 215–319 ms, back pops 381–565 ms,
+    immediate Add dialog tap 200 ms).
+  - `T406_STRESS_TABS` (20 switches under 2,000-torrent live churn):
+    `avg_ms=401.10`, `max_ms=483.62`, `frame_p50_ms=7.82`,
+    `frame_p90_ms=62.30`, `frame_p95_ms=68.43`, `frame_p99_ms=87.31`,
+    `dropped_reports=0`.
+
+### Follow-ups identified
+
+1. **Upgrade `androidx.compose:compose-bom`** from `2024.09.00` (Compose 1.7.0)
+   to `2026.01.01` (Compose 1.10.2) in a dedicated dependency-update slice: an
+   A/B warm `gfxinfo` check on Pixel 7a (10 rapid 250 ms `Library ↔ Torrents`
+   taps, debug APK) improved p50 from 34 ms → 19 ms, p99 from 113 ms → 97 ms,
+   and janky frames from 68.0% → 33.7%, and enables pausable lazy prefetch.
+2. **Decompose `ProductEngineService.kt` and `MainActivity.kt`** non-UI
+   responsibilities into cohesive managers in a follow-up tactical.
+3. **Add Android Baseline Profiles** for release/Play builds so cold Compose
+   measure/layout/draw paths are AOT-compiled ahead of first launch.

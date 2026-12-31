@@ -1,5 +1,24 @@
 # Client Surfaces
 
+Tactical [406](../tactical/406-android-ui-responsiveness.md) eliminates Android
+Compose navigation stalls and fixes load-bearing FFI, presentation, and
+large-list boundaries. `NavHost` uses instant transitions everywhere
+(`EnterTransition.None` / `ExitTransition.None`) with a capture-free graph
+built once; an activity-scoped `ProductUiModel` retains state across brief
+`onStop`/rebind cycles and derives narrow `distinctUntilChanged` slices (and
+filtered/sorted torrent lists) off the main thread. `AndroidApplicationClient`
+subscribes via a cloned `ViewHub` handle without blocking on slow async
+commands, `ViewHub` stops republishing unchanged storage/settings on
+torrent-list ticks and coalesces direct diagnostic bursts, and Android
+presentation ownership is split per slot with synchronous caller-side epochs,
+cached request-keyed Library pages, on-demand Logs diagnostics, and 4 MiB
+scale-safe queue budgets. `LogsShell` uses a keyed `LazyColumn`, `PieceMap`
+uses a linear sweep, and detail/dialog screens memoize derived lists.
+Verified against synthetic 2,000-torrent / 10,000-file / 2,000-swarm / 512-log
+/ 10,000-piece churn on an API 35 emulator (103/103 instrumented tests, 1.30%
+janky frames / 17.3 ms p99 across 20 rapid switches) and a physical Pixel 7a
+(live `gfxinfo` p95 21 ms → 7 ms, high input latency 91 → 11).
+
 Tactical [402](../tactical/402-desktop-extension-setup-recovery.md) separates
 the browser’s passive desktop check, explicit Start, and active library.
 The popup reports readiness from desktop control attachment. A stopped or
