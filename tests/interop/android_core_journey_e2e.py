@@ -955,8 +955,11 @@ def run_journey(
         tap_bounds(adb, edit_box.attrib["bounds"])
         time.sleep(0.25)
         adb.shell("input", "text", shlex.quote(in_app_uri))
-        time.sleep(0.3)
-        adb.shell("input", "keyevent", "KEYCODE_ESCAPE")
+        time.sleep(0.4)
+        # Only hide the IME if it covers the dialog button; never send KEYCODE_ESCAPE,
+        # which dismisses AlertDialog on Android 17+.
+        if find_clickable(fresh_ui(adb), "Download all", package=package, exact=True) is None:
+            adb.shell("input", "keyevent", "KEYCODE_BACK")
         wait_for_ui(
             adb,
             "enabled Download all button",
