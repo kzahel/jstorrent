@@ -36,7 +36,8 @@ internal class ProductSettingsAndNetworkController(
     val recoveryNetworkGateClosed: AtomicBoolean,
     private val requestStop: (reason: String) -> Unit,
 ) {
-    private val context = host.context
+    private val context: Context
+        get() = host.context
     private val scope = host.scope
     private val mutableState = host.mutableState
     private val client: AndroidApplicationClient

@@ -1,9 +1,11 @@
 package org.rstorrent.bootstrap
 
+import android.content.Context
 import android.net.Uri
 import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -42,18 +44,33 @@ internal class ProductDataResetController(
     /** Opens a client on the current registry, without its companion. */
     private val reopenProductApplication: suspend () -> Unit,
     private val closeProductApplication: suspend () -> Unit,
+    private val withRootRegistry: suspend ((ProductSafRootRegistryState) -> List<ProductSafRootGrant>) -> List<ProductSafRootGrant> =
+        { read -> saf.withRootRegistry(read) },
+    private val persistJournal: (ProductDataResetJournal) -> Unit = { journal ->
+        ProductDataResetJournalStore.persist(host.context, journal)
+    },
+    private val logInfo: (String) -> Unit = { Log.i(TAG, it) },
+    private val logError: (String, Throwable) -> Unit = { message, error ->
+        Log.e(TAG, message, error)
+    },
 ) {
-    private val context = host.context
+    private val context: Context
+        get() = host.context
     private val scope = host.scope
     private val mutableState = host.mutableState
     private val client: AndroidApplicationClient
         get() = host.client
 
     private val active = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private val jobLock = Any()
     private val dataResetOwnerMutation = Mutex()
     @Volatile private var dataResetJournal: ProductDataResetJournal? = null
     @Volatile private var dataResetProcessKillAfterTorrentsForTest: Int? = null
+    private var admissionJob: Job? = null
     private var dataResetJob: Job? = null
+
+    private fun isClosed(): Boolean = closed.get() || host.stopped
 
     /** True from admission until a fresh profile is verified, across restarts. */
     val isActive: Boolean
@@ -95,61 +112,109 @@ internal class ProductDataResetController(
         return recoveredDataReset
     }
 
-    /** Retires the driving job; the persisted journal resumes the reset later. */
+    /** Retires any admission or driving job; a persisted journal resumes later. */
     suspend fun cancelAndJoin() {
-        dataResetJob?.cancelAndJoin()
+        while (true) {
+            val (pendingAdmission, activeDrive) =
+                synchronized(jobLock) {
+                    closed.set(true)
+                    val admission = admissionJob
+                    val drive = dataResetJob
+                    admissionJob = null
+                    dataResetJob = null
+                    admission to drive
+                }
+            if (pendingAdmission == null && activeDrive == null) return
+            pendingAdmission?.cancelAndJoin()
+            if (pendingAdmission != null && dataResetJournal == null) {
+                active.set(false)
+            }
+            activeDrive?.cancelAndJoin()
+        }
     }
 
     fun clearAllData(deleteDownloadedFiles: Boolean) {
-        if (!active.compareAndSet(false, true)) {
+        val launched =
+            synchronized(jobLock) {
+                if (isClosed()) {
+                active.set(false)
+                return
+            }
+                if (!active.compareAndSet(false, true)) {
+                    null
+                } else {
+                    lateinit var job: Job
+                    job =
+                        scope.launch(start = CoroutineStart.LAZY) {
+                            try {
+                                admitDataReset(deleteDownloadedFiles)
+                            } finally {
+                                synchronized(jobLock) {
+                                    if (admissionJob === job) admissionJob = null
+                                }
+                            }
+                        }
+                    admissionJob = job
+                    job
+                }
+            }
+        if (launched == null) {
             host.rejectMutationDuringDataReset()
             return
         }
-        Log.i(TAG, "data_reset_requested delete=$deleteDownloadedFiles")
-        refreshLifecycleInteractions()
-        scope.launch {
-            try {
-                host.clientReady.await()
-                host.awaitProductCommands()
-                val snapshot = dataResetSnapshot()
-                check(snapshot.torrents.none { it.removalState != null }) {
-                    "wait for the current torrent removal to finish before clearing data"
-                }
-                val roots =
-                    saf.withRootRegistry { registry ->
-                        check(registry.pending == null) {
-                            "wait for the current download-folder operation to finish"
-                        }
-                        check(
-                            registry.selectionCandidate == null &&
-                                registry.selectionRepairRootId == null,
-                        ) { "finish or cancel the current download-folder selection" }
-                        check(
-                            registry.roots.map(ProductSafRootGrant::rootId).sorted() ==
-                                snapshot.storage.roots.map { it.rootId }.sorted(),
-                        ) { "Android and application download-folder registries differ" }
-                        registry.roots.sortedBy(ProductSafRootGrant::rootId)
-                    }
-                val journal =
-                    ProductDataResetJournal.capture(
-                        deleteData = deleteDownloadedFiles,
-                        torrentIds = snapshot.torrents.map { it.torrentId },
-                        roots = roots,
-                    )
-                persistDataReset(journal)
-                resumeDataReset(journal)
-            } catch (error: Throwable) {
-                if (dataResetJournal == null) {
-                    active.set(false)
-                    refreshLifecycleInteractions()
-                    Log.e(
-                        TAG,
-                        "data_reset_start_failed delete=$deleteDownloadedFiles",
-                        error,
-                    )
-                }
-                host.reportError(error)
+        logInfo("data_reset_requested delete=$deleteDownloadedFiles")
+        if (!isClosed()) refreshLifecycleInteractions()
+        launched.start()
+    }
+
+    private suspend fun admitDataReset(deleteDownloadedFiles: Boolean) {
+        try {
+            host.clientReady.await()
+            host.awaitProductCommands()
+            val snapshot = dataResetSnapshot()
+            check(snapshot.torrents.none { it.removalState != null }) {
+                "wait for the current torrent removal to finish before clearing data"
             }
+            val roots =
+                withRootRegistry { registry ->
+                    check(registry.pending == null) {
+                        "wait for the current download-folder operation to finish"
+                    }
+                    check(
+                        registry.selectionCandidate == null &&
+                            registry.selectionRepairRootId == null,
+                    ) { "finish or cancel the current download-folder selection" }
+                    check(
+                        registry.roots.map(ProductSafRootGrant::rootId).sorted() ==
+                            snapshot.storage.roots.map { it.rootId }.sorted(),
+                    ) { "Android and application download-folder registries differ" }
+                    registry.roots.sortedBy(ProductSafRootGrant::rootId)
+                }
+            if (isClosed()) {
+                active.set(false)
+                return
+            }
+            val journal =
+                ProductDataResetJournal.capture(
+                    deleteData = deleteDownloadedFiles,
+                    torrentIds = snapshot.torrents.map { it.torrentId },
+                    roots = roots,
+                )
+            persistDataReset(journal)
+            resumeDataReset(journal)
+        } catch (error: Throwable) {
+            if (dataResetJournal == null) {
+                active.set(false)
+                if (!isClosed()) refreshLifecycleInteractions()
+            }
+            if (error is CancellationException && isClosed()) return
+            if (dataResetJournal == null) {
+                logError(
+                    "data_reset_start_failed delete=$deleteDownloadedFiles",
+                    error,
+                )
+            }
+            host.reportError(error)
         }
     }
 
@@ -161,11 +226,13 @@ internal class ProductDataResetController(
             "data reset process-kill injection is debug-only"
         }
         require(completedTorrents > 0) { "process-kill cursor must be positive" }
+        if (isClosed()) return
         dataResetProcessKillAfterTorrentsForTest = completedTorrents
         clearAllData(deleteDownloadedFiles)
     }
 
     fun retryDataReset() {
+        if (isClosed()) return
         val resumed = dataResetJournal?.resumedAfterFailure() ?: return
         runCatching {
             persistDataReset(resumed)
@@ -174,6 +241,7 @@ internal class ProductDataResetController(
     }
 
     fun finishDataResetKeepingRemainingFiles() {
+        if (isClosed()) return
         val resumed = dataResetJournal?.resumedKeepingRemainingFiles() ?: return
         runCatching {
             persistDataReset(resumed)
@@ -187,17 +255,37 @@ internal class ProductDataResetController(
     }
 
     fun resumeDataReset(journal: ProductDataResetJournal) {
-        dataResetJournal = journal
-        active.set(true)
-        publishDataReset(journal)
-        refreshLifecycleInteractions()
-        if (dataResetJob?.isActive == true) return
-        dataResetJob =
-            scope.launch {
-                dataResetOwnerMutation.withLock {
-                    driveDataReset()
+        val launched =
+            synchronized(jobLock) {
+                if (isClosed()) {
+                active.set(false)
+                return
+            }
+                dataResetJournal = journal
+                active.set(true)
+                if (dataResetJob?.isActive == true) {
+                    null
+                } else {
+                    lateinit var job: Job
+                    job =
+                        scope.launch(start = CoroutineStart.LAZY) {
+                            try {
+                                dataResetOwnerMutation.withLock {
+                                    driveDataReset()
+                                }
+                            } finally {
+                                synchronized(jobLock) {
+                                    if (dataResetJob === job) dataResetJob = null
+                                }
+                            }
+                        }
+                    dataResetJob = job
+                    job
                 }
             }
+        publishDataReset(journal)
+        if (!isClosed()) refreshLifecycleInteractions()
+        launched?.start()
     }
 
     private suspend fun driveDataReset() {
@@ -332,7 +420,7 @@ internal class ProductDataResetController(
                 }
             }
         } catch (error: Throwable) {
-            if (error is CancellationException && host.stopped) return
+            if (error is CancellationException && isClosed()) return
             val current = dataResetJournal ?: return
             val failure =
                 ProductDataResetFailure(
@@ -536,7 +624,7 @@ internal class ProductDataResetController(
     }
 
     private fun persistDataReset(journal: ProductDataResetJournal): ProductDataResetJournal {
-        ProductDataResetJournalStore.persist(context, journal)
+        persistJournal(journal)
         dataResetJournal = journal
         publishDataReset(journal)
         return journal

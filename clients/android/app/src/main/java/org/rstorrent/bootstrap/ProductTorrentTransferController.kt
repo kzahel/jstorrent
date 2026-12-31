@@ -1,5 +1,6 @@
 package org.rstorrent.bootstrap
 
+import android.content.Context
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
@@ -55,7 +56,8 @@ internal class ProductTorrentTransferController(
         awaitFileSelection: Boolean,
     ) -> Boolean,
 ) {
-    private val context = host.context
+    private val context: Context
+        get() = host.context
     private val scope = host.scope
     private val mutableState = host.mutableState
     private val client: AndroidApplicationClient

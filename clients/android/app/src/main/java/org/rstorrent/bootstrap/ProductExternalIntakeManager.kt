@@ -1,5 +1,6 @@
 package org.rstorrent.bootstrap
 
+import android.content.Context
 import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
@@ -10,9 +11,12 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Log
 import java.io.FileNotFoundException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.update
@@ -21,6 +25,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.rstorrent.session.uniffi.AddTorrentDisposition
 import org.rstorrent.session.uniffi.Command
@@ -67,11 +72,15 @@ internal sealed interface ExternalMetadataDisposition {
 internal class ProductExternalIntakeManager(
     private val host: ProductServiceHost,
     private val transfers: ProductTorrentTransferController,
+    private val clockMillis: () -> Long = SystemClock::elapsedRealtime,
+    private val logLine: (String) -> Unit = { Log.i(TAG, it) },
 ) {
-    private val context = host.context
+    private val context: Context
+        get() = host.context
     private val scope = host.scope
     private val mutableState = host.mutableState
 
+    private val closed = AtomicBoolean(false)
     private val externalIntakeController = ExternalIntakeController()
     private val externalIntakeMutation = Mutex()
     private val externalContentMutation = Mutex()
@@ -82,10 +91,14 @@ internal class ProductExternalIntakeManager(
     @Volatile private var externalAdmissionCancellationSignal: CancellationSignal? = null
     private var externalNoticeSequence = 0L
 
+    private fun isClosed(): Boolean = closed.get() || host.stopped
+
     fun admitExternalIntent(command: Intent) {
+        if (isClosed()) return
         scope.launch {
-            val started = SystemClock.elapsedRealtime()
+            val started = clockMillis()
             externalIntakeMutation.withLock {
+                if (isClosed()) return@withLock
                 val forwardedRejection =
                     command.getStringExtra(MainActivity.EXTRA_EXTERNAL_REJECTION)
                 if (forwardedRejection != null) {
@@ -165,7 +178,7 @@ internal class ProductExternalIntakeManager(
                     source.kind,
                     "received",
                     "accepted",
-                    durationMillis = SystemClock.elapsedRealtime() - started,
+                    durationMillis = clockMillis() - started,
                     disposition = "admitted",
                 )
                 publishExternalSnapshot()
@@ -186,7 +199,7 @@ internal class ProductExternalIntakeManager(
                     source.kind,
                     "duplicate",
                     "exact_source",
-                    durationMillis = SystemClock.elapsedRealtime() - started,
+                    durationMillis = clockMillis() - started,
                     disposition = "coalesced",
                 )
             ExternalAdmissionDisposition.QUEUE_FULL -> {
@@ -196,7 +209,7 @@ internal class ProductExternalIntakeManager(
                     source.kind,
                     "rejected",
                     "queue_full",
-                    durationMillis = SystemClock.elapsedRealtime() - started,
+                    durationMillis = clockMillis() - started,
                     disposition = "queue_full",
                 )
             }
@@ -214,6 +227,7 @@ internal class ProductExternalIntakeManager(
         values: List<String>,
         awaitFileSelection: Boolean,
     ): Boolean {
+        if (isClosed()) return false
         val sources =
             values.map {
                 runCatching { ExternalIntakeSource.create(kind, it.trim()) }.getOrNull()
@@ -226,8 +240,9 @@ internal class ProductExternalIntakeManager(
                 null
             }
         scope.launch {
-            val started = SystemClock.elapsedRealtime()
+            val started = clockMillis()
             externalIntakeMutation.withLock {
+                if (isClosed()) return@withLock
                 for (source in sources) {
                     admitExternalSource(
                         source,
@@ -243,7 +258,7 @@ internal class ProductExternalIntakeManager(
     }
 
     private fun submitHeldAddLocked() {
-        if (externalSubmissionJob?.isActive == true) return
+        if (isClosed() || externalSubmissionJob?.isActive == true) return
         val work =
             externalIntakeController.takeHeldSubmission(host.currentSafRootForAdd() != null)
                 ?: return
@@ -261,74 +276,90 @@ internal class ProductExternalIntakeManager(
             null,
             "rejected",
             reason,
-            durationMillis = SystemClock.elapsedRealtime() - started,
+            durationMillis = clockMillis() - started,
             disposition = "rejected",
         )
     }
 
     private fun scheduleExternalAdmissionLocked() {
-        if (externalAdmissionJob?.isActive == true) return
-        externalAdmissionJob =
-            scope.launch {
-                while (true) {
-                    val pending =
+        if (isClosed() || externalAdmissionJob?.isActive == true) return
+        lateinit var job: Job
+        job =
+            scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    while (true) {
+                        val pending =
+                            externalIntakeMutation.withLock {
+                                if (isClosed()) {
+                                    if (externalAdmissionJob === job) externalAdmissionJob = null
+                                    return@withLock null
+                                }
+                                val work = externalIntakeController.nextReceived()
+                                if (work == null) {
+                                    if (externalAdmissionJob === job) externalAdmissionJob = null
+                                    null
+                                } else {
+                                    work to externalAdmissionHints.getValue(work.intakeId)
+                                }
+                            } ?: return@launch
+                        val started = clockMillis()
+                        val disposition = inspectExternalContent(pending.first, pending.second)
                         externalIntakeMutation.withLock {
-                            val work = externalIntakeController.nextReceived()
-                            if (work == null) {
-                                externalAdmissionJob = null
-                                null
-                            } else {
-                                work to externalAdmissionHints.getValue(work.intakeId)
+                            if (isClosed()) return@withLock
+                            externalAdmissionHints.remove(pending.first.intakeId)
+                            when (disposition) {
+                                is ExternalMetadataDisposition.Accepted -> {
+                                    externalIntakeController.completeContentAdmission(
+                                        pending.first.intakeId,
+                                        accepted = true,
+                                        displayLabel = disposition.displayLabel,
+                                        knownLength = disposition.knownLength,
+                                        rootReady = host.currentSafRootForAdd() != null,
+                                    )
+                                    logExternalIntake(
+                                        pending.first.intakeId,
+                                        ExternalIntakeKind.TORRENT_FILE,
+                                        "presented",
+                                        "metadata_accepted",
+                                        durationMillis =
+                                            clockMillis() - started,
+                                        disposition = "admitted",
+                                    )
+                                }
+                                is ExternalMetadataDisposition.Rejected -> {
+                                    externalIntakeController.completeContentAdmission(
+                                        pending.first.intakeId,
+                                        accepted = false,
+                                        displayLabel = null,
+                                        knownLength = null,
+                                        rootReady = host.currentSafRootForAdd() != null,
+                                    )
+                                    publishExternalNotice(ExternalIntakeNoticeKind.REJECTED)
+                                    logExternalIntake(
+                                        pending.first.intakeId,
+                                        ExternalIntakeKind.TORRENT_FILE,
+                                        "rejected",
+                                        disposition.reason,
+                                        durationMillis =
+                                            clockMillis() - started,
+                                        disposition = "rejected",
+                                    )
+                                }
                             }
-                        } ?: return@launch
-                    val started = SystemClock.elapsedRealtime()
-                    val disposition = inspectExternalContent(pending.first, pending.second)
-                    externalIntakeMutation.withLock {
-                        externalAdmissionHints.remove(pending.first.intakeId)
-                        when (disposition) {
-                            is ExternalMetadataDisposition.Accepted -> {
-                                externalIntakeController.completeContentAdmission(
-                                    pending.first.intakeId,
-                                    accepted = true,
-                                    displayLabel = disposition.displayLabel,
-                                    knownLength = disposition.knownLength,
-                                    rootReady = host.currentSafRootForAdd() != null,
-                                )
-                                logExternalIntake(
-                                    pending.first.intakeId,
-                                    ExternalIntakeKind.TORRENT_FILE,
-                                    "presented",
-                                    "metadata_accepted",
-                                    durationMillis =
-                                        SystemClock.elapsedRealtime() - started,
-                                    disposition = "admitted",
-                                )
-                            }
-                            is ExternalMetadataDisposition.Rejected -> {
-                                externalIntakeController.completeContentAdmission(
-                                    pending.first.intakeId,
-                                    accepted = false,
-                                    displayLabel = null,
-                                    knownLength = null,
-                                    rootReady = host.currentSafRootForAdd() != null,
-                                )
-                                publishExternalNotice(ExternalIntakeNoticeKind.REJECTED)
-                                logExternalIntake(
-                                    pending.first.intakeId,
-                                    ExternalIntakeKind.TORRENT_FILE,
-                                    "rejected",
-                                    disposition.reason,
-                                    durationMillis =
-                                        SystemClock.elapsedRealtime() - started,
-                                    disposition = "rejected",
-                                )
-                            }
+                            publishExternalSnapshot()
+                            submitHeldAddLocked()
                         }
-                        publishExternalSnapshot()
-                        submitHeldAddLocked()
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        externalIntakeMutation.withLock {
+                            if (externalAdmissionJob === job) externalAdmissionJob = null
+                        }
                     }
                 }
             }
+        externalAdmissionJob = job
+        job.start()
     }
 
     private suspend fun inspectExternalContent(
@@ -394,9 +425,10 @@ internal class ProductExternalIntakeManager(
         intakeId: Long,
         startContent: Boolean,
     ) {
-        if (host.rejectMutationDuringDataReset()) return
+        if (isClosed() || host.rejectMutationDuringDataReset()) return
         scope.launch {
             externalIntakeMutation.withLock {
+                if (isClosed()) return@withLock
                 if (externalIntakeController.setStartContent(intakeId, startContent)) {
                     publishExternalSnapshot()
                 }
@@ -405,9 +437,10 @@ internal class ProductExternalIntakeManager(
     }
 
     fun confirmExternalIntake(intakeId: Long, awaitFileSelection: Boolean?) {
-        if (host.rejectMutationDuringDataReset()) return
+        if (isClosed() || host.rejectMutationDuringDataReset()) return
         scope.launch {
             externalIntakeMutation.withLock {
+                if (isClosed()) return@withLock
                 val work =
                     externalIntakeController.confirm(
                         intakeId,
@@ -421,9 +454,10 @@ internal class ProductExternalIntakeManager(
     }
 
     fun retryExternalIntake(intakeId: Long) {
-        if (host.rejectMutationDuringDataReset()) return
+        if (isClosed() || host.rejectMutationDuringDataReset()) return
         scope.launch {
             externalIntakeMutation.withLock {
+                if (isClosed()) return@withLock
                 val work =
                     externalIntakeController.retry(
                         intakeId,
@@ -436,10 +470,11 @@ internal class ProductExternalIntakeManager(
     }
 
     fun cancelExternalIntake(intakeId: Long) {
-        if (host.rejectMutationDuringDataReset()) return
+        if (isClosed() || host.rejectMutationDuringDataReset()) return
         scope.launch {
             val submission =
                 externalIntakeMutation.withLock {
+                    if (isClosed()) return@launch
                     if (!externalIntakeController.cancel(intakeId, host.currentSafRootForAdd() != null)) {
                         return@withLock null
                     }
@@ -449,23 +484,30 @@ internal class ProductExternalIntakeManager(
                     externalSubmissionJob
                 }
             submission?.cancelAndJoin()
-            externalIntakeMutation.withLock { submitHeldAddLocked() }
+            externalIntakeMutation.withLock {
+                if (isClosed()) return@launch
+                submitHeldAddLocked()
+            }
             logExternalIntake(intakeId, null, "cancelled", "user")
         }
     }
 
     private fun scheduleExternalSubmissionLocked(work: ExternalIntakeWork) {
+        if (isClosed()) return
         check(externalSubmissionJob?.isActive != true) {
             "external intake already has a submission job"
         }
-        externalSubmissionJob =
-            scope.launch {
-                val started = SystemClock.elapsedRealtime()
+        lateinit var job: Job
+        job =
+            scope.launch(start = CoroutineStart.LAZY) {
+                val started = clockMillis()
                 try {
                     host.clientReady.await()
+                    if (isClosed()) return@launch
                     val storageRoot = host.currentSafRootForAdd()
                     if (storageRoot == null) {
                         externalIntakeMutation.withLock {
+                            if (isClosed()) return@withLock
                             externalIntakeController.submissionRootUnavailable(work.intakeId)
                             publishExternalSnapshot()
                         }
@@ -526,6 +568,7 @@ internal class ProductExternalIntakeManager(
                                 ExternalIntakeNoticeKind.SELECTION_EXPANDED
                         }
                     externalIntakeMutation.withLock {
+                        if (isClosed()) return@withLock
                         if (host.currentSafRootForAdd() == null) {
                             if (
                                 externalIntakeController.submissionRootUnavailable(
@@ -539,7 +582,7 @@ internal class ProductExternalIntakeManager(
                                     "awaiting_root",
                                     "root_unavailable",
                                     durationMillis =
-                                        SystemClock.elapsedRealtime() - started,
+                                        clockMillis() - started,
                                 )
                             }
                             return@withLock
@@ -569,7 +612,7 @@ internal class ProductExternalIntakeManager(
                                     else -> "success"
                                 },
                                 "complete",
-                                durationMillis = SystemClock.elapsedRealtime() - started,
+                                durationMillis = clockMillis() - started,
                                 disposition = notice.name.lowercase(),
                             )
                         }
@@ -580,6 +623,7 @@ internal class ProductExternalIntakeManager(
                     val retryable = isRetryableExternalFailure(error)
                     val reason = externalFailureReason(error)
                     externalIntakeMutation.withLock {
+                        if (isClosed()) return@withLock
                         val failureDisposition =
                             externalIntakeController.failSubmission(
                                 work.intakeId,
@@ -604,7 +648,7 @@ internal class ProductExternalIntakeManager(
                                     ExternalSubmissionFailureDisposition.TERMINAL -> "terminal"
                                 },
                                 reason,
-                                durationMillis = SystemClock.elapsedRealtime() - started,
+                                durationMillis = clockMillis() - started,
                                 disposition =
                                     when (failureDisposition) {
                                         ExternalSubmissionFailureDisposition.RETRYABLE -> "retryable"
@@ -615,12 +659,20 @@ internal class ProductExternalIntakeManager(
                     }
                 } finally {
                     externalCancellationSignal = null
-                    externalIntakeMutation.withLock {
-                        externalSubmissionJob = null
-                        submitHeldAddLocked()
+                    withContext(NonCancellable) {
+                        externalIntakeMutation.withLock {
+                            if (externalSubmissionJob === job) {
+                                externalSubmissionJob = null
+                            }
+                            if (!isClosed()) {
+                                submitHeldAddLocked()
+                            }
+                        }
                     }
                 }
             }
+        externalSubmissionJob = job
+        job.start()
     }
 
     private suspend fun readExternalTorrentSource(work: ExternalIntakeWork): BoundedTorrentSource {
@@ -669,8 +721,7 @@ internal class ProductExternalIntakeManager(
         byteCount: Int = 0,
         peakSourceBytes: Int = 0,
     ) {
-        Log.i(
-            TAG,
+        logLine(
             "external_intake id=${intakeId ?: 0L} " +
                 "kind=${kind?.name?.lowercase() ?: "unknown"} phase=$phase " +
                 "reason=$reason count=1 depth=${externalIntakeController.descriptorCount()} " +
@@ -681,8 +732,10 @@ internal class ProductExternalIntakeManager(
 
     /** Re-evaluates queued adds once the default download folder changes state. */
     fun rootAvailabilityChanged(ready: Boolean) {
+        if (isClosed()) return
         scope.launch {
             externalIntakeMutation.withLock {
+                if (isClosed()) return@withLock
                 externalIntakeController.rootAvailabilityChanged(ready)
                 publishExternalSnapshot()
                 submitHeldAddLocked()
@@ -690,12 +743,26 @@ internal class ProductExternalIntakeManager(
         }
     }
 
-    /** Cancels provider reads, then retires both intake jobs. */
+    /** Stops admitting or scheduling intake work, cancels provider reads, and retires both intake jobs. */
     suspend fun close() {
+        closed.set(true)
         externalAdmissionCancellationSignal?.cancel()
         externalCancellationSignal?.cancel()
-        externalAdmissionJob?.cancelAndJoin()
-        externalSubmissionJob?.cancelAndJoin()
+        while (true) {
+            val (admission, submission) =
+                externalIntakeMutation.withLock {
+                    val admissionJob = externalAdmissionJob
+                    val submissionJob = externalSubmissionJob
+                    externalAdmissionJob = null
+                    externalSubmissionJob = null
+                    admissionJob to submissionJob
+                }
+            if (admission == null && submission == null) return
+            externalAdmissionCancellationSignal?.cancel()
+            externalCancellationSignal?.cancel()
+            admission?.cancelAndJoin()
+            submission?.cancelAndJoin()
+        }
     }
 }
 

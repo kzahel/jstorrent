@@ -1,11 +1,15 @@
 package org.rstorrent.bootstrap
 
+import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,6 +37,7 @@ import org.rstorrent.session.uniffi.RemovalDataPolicy
 import org.rstorrent.session.uniffi.SeedStopLimit
 import org.rstorrent.session.uniffi.SubscriptionSpec
 import org.rstorrent.session.uniffi.TorrentState
+import org.rstorrent.session.uniffi.TrackerView
 import org.rstorrent.session.uniffi.TransferRateLimit
 import org.rstorrent.session.uniffi.ViewPatch
 import org.rstorrent.session.uniffi.ViewProjection
@@ -56,15 +61,23 @@ internal class ProductServiceTestHarness(
     private val diagnostics: () -> ProductEngineDiagnostics,
     private val captureResources: () -> ProductEngineService.ResourceSnapshot,
 ) {
-    private val context = host.context
+    private val context: Context
+        get() = host.context
     private val scope = host.scope
     private val mutableState = host.mutableState
     private val client: AndroidApplicationClient
         get() = host.client
 
     private val productQuotaRestartEvidenceArmed = AtomicBoolean(false)
-    private var trackerEvidenceSubscription: AndroidViewSubscription? = null
-    private var trackerEvidenceJob: Job? = null
+    private val trackerEvidence =
+        TrackerEvidenceSession(
+            scope = scope,
+            clientReady = host.clientReady,
+            clientOpen = { host.clientOpen },
+            stopped = { host.stopped },
+            subscribe = { spec -> client.subscribe(spec) },
+            reportError = host::reportError,
+        )
 
     fun addMagnetWithTrackerPolicyForTest(
         magnet: String,
@@ -559,68 +572,162 @@ internal class ProductServiceTestHarness(
         check(ProductSafDocuments.isDebuggable(context)) {
             "tracker evidence subscription is debug-only"
         }
-        trackerEvidenceJob?.cancel()
-        trackerEvidenceSubscription?.close()
-        trackerEvidenceJob = null
-        trackerEvidenceSubscription = null
-        trackerEvidenceJob =
-            scope.launch {
-                val subscription =
-                    client.subscribe(
-                        SubscriptionSpec(
-                            ViewSelector.Torrent(torrentId),
-                            ViewProjection.TRACKERS,
-                            DeliveryPolicy(0U, 256U * 1024U),
-                            null,
-                            CatalogPageRequest(0U, 1_024U),
-                        ),
-                    )
-                trackerEvidenceSubscription = subscription
-                try {
-                    while (true) {
-                        val update = subscription.nextUpdate() ?: break
-                        val trackers =
-                            when (val payload = update.payload) {
-                                is ViewUpdatePayload.Snapshot ->
-                                    (payload.snapshot as? ViewSnapshot.Trackers)?.trackers.orEmpty()
-                                is ViewUpdatePayload.Patch ->
-                                    (payload.patch as? ViewPatch.Trackers)?.upsert.orEmpty()
-                                is ViewUpdatePayload.ResetRequired -> {
-                                    subscription.resync()
-                                    emptyList()
-                                }
-                            }
-                        trackers.forEach { tracker ->
-                            Log.i(
-                                TAG,
-                                "tracker_evidence torrent=$torrentId security=${tracker.security} " +
-                                    "status=${tracker.status} attempts=${tracker.totalAttempts} " +
-                                    "failures=${tracker.consecutiveFailures} " +
-                                    "peer_count=${tracker.lastPeerCount ?: -1} " +
-                                    "error=${tracker.lastError != null} " +
-                                    "error_detail=${tracker.lastError ?: "none"}",
-                            )
-                        }
-                    }
-                } catch (error: Throwable) {
-                    if (!host.stopped && error !is CancellationException) host.reportError(error)
-                } finally {
-                    subscription.close()
-                }
-            }
+        trackerEvidence.subscribe(torrentId)
     }
 
     /** Closes the tracker evidence stream before its client goes away. */
     suspend fun closeTrackerEvidence() {
-        trackerEvidenceJob?.cancel()
-        trackerEvidenceSubscription?.close()
-        trackerEvidenceJob?.join()
-        trackerEvidenceJob = null
-        trackerEvidenceSubscription = null
+        trackerEvidence.close()
     }
 
     fun resourceSnapshotForTest(): ProductEngineService.ResourceSnapshot {
         check(ProductSafDocuments.isDebuggable(context)) { "resource snapshot is debug-only" }
         return captureResources()
     }
+}
+
+/**
+ * Owns the single debug tracker-evidence subscription. Waits for [clientReady]
+ * so a cold-bound activity can request evidence immediately, and retires both
+ * active and superseded subscription jobs before [close] returns.
+ */
+internal class TrackerEvidenceSession(
+    private val scope: CoroutineScope,
+    private val clientReady: Deferred<Unit>,
+    private val clientOpen: () -> Boolean,
+    private val stopped: () -> Boolean,
+    private val subscribe: suspend (SubscriptionSpec) -> AndroidViewSubscription,
+    private val reportError: (Throwable) -> Unit,
+    private val logTracker: (String, TrackerView) -> Unit = ::logTrackerEvidence,
+) {
+    private val ownership = Any()
+    private var generation = 0L
+    private var subscription: AndroidViewSubscription? = null
+    private var currentJob: Job? = null
+    private val activeJobs = mutableSetOf<Job>()
+
+    fun subscribe(torrentId: String) {
+        var previousJob: Job? = null
+        var previousSubscription: AndroidViewSubscription? = null
+        var nextJob: Job? = null
+        synchronized(ownership) {
+            previousJob = currentJob
+            previousSubscription = subscription
+            currentJob = null
+            subscription = null
+            val currentGeneration = ++generation
+            if (!stopped()) {
+                lateinit var job: Job
+                job =
+                    scope.launch(start = CoroutineStart.LAZY) {
+                        collect(torrentId, currentGeneration, job)
+                    }
+                activeJobs += job
+                currentJob = job
+                nextJob = job
+            }
+        }
+        previousJob?.cancel()
+        previousSubscription?.close()
+        nextJob?.start()
+    }
+
+    suspend fun close() {
+        val (jobsToJoin, activeSubscription) =
+            synchronized(ownership) {
+                generation++
+                val jobs = activeJobs.toList()
+                val currentSubscription = subscription
+                currentJob = null
+                subscription = null
+                jobs to currentSubscription
+            }
+        jobsToJoin.forEach { it.cancel() }
+        activeSubscription?.close()
+        jobsToJoin.forEach { it.join() }
+    }
+
+    private suspend fun collect(
+        torrentId: String,
+        currentGeneration: Long,
+        job: Job,
+    ) {
+        var activeSubscription: AndroidViewSubscription? = null
+        try {
+            clientReady.await()
+            if (!isCurrentAndOpen(currentGeneration)) return
+            val opened =
+                subscribe(
+                    SubscriptionSpec(
+                        ViewSelector.Torrent(torrentId),
+                        ViewProjection.TRACKERS,
+                        DeliveryPolicy(0U, 256U * 1024U),
+                        null,
+                        CatalogPageRequest(0U, 1_024U),
+                    ),
+                )
+            val accepted =
+                synchronized(ownership) {
+                    if (currentGeneration == generation && !stopped() && clientOpen()) {
+                        subscription = opened
+                        true
+                    } else {
+                        false
+                    }
+                }
+            if (!accepted) {
+                opened.close()
+                return
+            }
+            activeSubscription = opened
+            while (true) {
+                val update = opened.nextUpdate() ?: break
+                val trackers =
+                    when (val payload = update.payload) {
+                        is ViewUpdatePayload.Snapshot ->
+                            (payload.snapshot as? ViewSnapshot.Trackers)?.trackers.orEmpty()
+                        is ViewUpdatePayload.Patch ->
+                            (payload.patch as? ViewPatch.Trackers)?.upsert.orEmpty()
+                        is ViewUpdatePayload.ResetRequired -> {
+                            opened.resync()
+                            emptyList()
+                        }
+                    }
+                trackers.forEach { tracker -> logTracker(torrentId, tracker) }
+            }
+        } catch (error: Throwable) {
+            if (!stopped() && error !is CancellationException) reportError(error)
+        } finally {
+            synchronized(ownership) {
+                if (activeSubscription != null && subscription === activeSubscription) {
+                    subscription = null
+                }
+                if (currentJob === job) {
+                    currentJob = null
+                }
+                activeJobs.remove(job)
+            }
+            activeSubscription?.close()
+        }
+    }
+
+    private fun isCurrentAndOpen(currentGeneration: Long): Boolean =
+        synchronized(ownership) {
+            currentGeneration == generation && !stopped() && clientOpen()
+        }
+}
+
+private fun logTrackerEvidence(
+    torrentId: String,
+    tracker: TrackerView,
+) {
+    Log.i(
+        TAG,
+        "tracker_evidence torrent=$torrentId security=${tracker.security} " +
+            "status=${tracker.status} attempts=${tracker.totalAttempts} " +
+            "failures=${tracker.consecutiveFailures} " +
+            "peer_count=${tracker.lastPeerCount ?: -1} " +
+            "error=${tracker.lastError != null} " +
+            "error_detail=${tracker.lastError ?: "none"}",
+    )
 }

@@ -1,6 +1,7 @@
 package org.rstorrent.bootstrap
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.util.Log
 import kotlinx.coroutines.Job
@@ -28,7 +29,8 @@ internal class ProductCompanionController(
     private val saf: ProductSafStorageController,
     private val settings: ProductSettingsAndNetworkController,
 ) {
-    private val context = host.context
+    private val context: Context
+        get() = host.context
     private val scope = host.scope
     private val mutableState = host.mutableState
     private val client: AndroidApplicationClient
