@@ -25,6 +25,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.rstorrent.bootstrap.ui.CatalogRecoveryScreen
 import org.rstorrent.bootstrap.ui.ChromeExtensionSetupDialog
+import org.rstorrent.bootstrap.ui.collect
 import org.rstorrent.bootstrap.ui.PrimaryDestination
 import org.rstorrent.bootstrap.ui.ProductApp
 import org.rstorrent.bootstrap.ui.ProductThemeMode
@@ -55,6 +57,12 @@ class MainActivity : ComponentActivity() {
     private val notificationsGranted = mutableStateOf(false)
     private val notificationNavigation = mutableStateOf<ProductNotificationNavigation?>(null)
     private val catalogRecovery: CatalogRecoveryModel by viewModels()
+
+    /**
+     * Outlives the binding: it keeps presenting the last state while the
+     * activity is stopped and unbound, so returning does not blank the UI.
+     */
+    private val productUi: ProductUiModel by viewModels()
     private val themeMode = mutableStateOf(ProductThemeMode.SYSTEM)
     private val dynamicColor = mutableStateOf(true)
     private var startDestination = PrimaryDestination.TORRENTS
@@ -237,6 +245,12 @@ class MainActivity : ComponentActivity() {
                 pendingBackgroundEnable = false
             }
         }
+    /** The bound service, or null once unbound; the UI model follows it. */
+    private fun presentProductService(service: ProductEngineService?) {
+        productService.value = service
+        productUi.attach(service)
+    }
+
     private val productConnection =
         object : ServiceConnection {
             override fun onServiceConnected(
@@ -265,7 +279,7 @@ class MainActivity : ComponentActivity() {
                     pendingProductCompanionCancelledRequestId = null
                     service.cancelCompanionRootRequest(it)
                 }
-                productService.value = service
+                presentProductService(service)
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                     deliverPendingProductStarts()
                 }
@@ -407,7 +421,7 @@ class MainActivity : ComponentActivity() {
             override fun onServiceDisconnected(name: ComponentName) {
                 serviceStopWatch?.cancel()
                 serviceStopWatch = null
-                productService.value = null
+                presentProductService(null)
             }
 
             override fun onNullBinding(name: ComponentName) {
@@ -433,7 +447,7 @@ class MainActivity : ComponentActivity() {
         if (productService.value === failed && productBound) {
             unbindService(productConnection)
             productBound = false
-            productService.value = null
+            presentProductService(null)
         }
     }
 
@@ -456,7 +470,7 @@ class MainActivity : ComponentActivity() {
         serviceStopWatch = null
         unbindService(productConnection)
         productBound = false
-        productService.value = null
+        presentProductService(null)
         productStartRequested = false
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) startProductService()
     }
@@ -584,6 +598,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         productService.value?.refreshNotificationEligibility()
+        // Android settings can revoke a folder grant while the app is away.
+        productService.value?.refreshSafStorageState()
     }
 
     override fun onStop() {
@@ -593,7 +609,7 @@ class MainActivity : ComponentActivity() {
         if (productBound) {
             unbindService(productConnection)
             productBound = false
-            productService.value = null
+            presentProductService(null)
         }
         productStartRequested = false
         super.onStop()
@@ -847,10 +863,11 @@ class MainActivity : ComponentActivity() {
                         onDynamicColor = ::setDynamicColor,
                         startDestination = startDestination,
                         onPrimaryDestination = ::setPrimaryDestination,
+                        model = productUi,
                     )
                     if (chromeExtensionSetupVisible.value) {
-                        val notifications = productService.value?.state
-                            ?.collectAsStateWithLifecycle()?.value?.notifications ?: ProductNotificationState()
+                        // Only the notification state, not every engine update.
+                        val notifications by productUi.notifications.collect()
                         ChromeExtensionSetupDialog(
                             ready = productService.value != null,
                             busy = chromeExtensionSetupBusy.value,
@@ -1146,7 +1163,7 @@ class MainActivity : ComponentActivity() {
             if (productBound) {
                 unbindService(productConnection)
                 productBound = false
-                productService.value = null
+                presentProductService(null)
             }
         }
         setContentView(

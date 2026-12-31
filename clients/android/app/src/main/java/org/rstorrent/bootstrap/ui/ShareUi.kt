@@ -45,8 +45,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.google.zxing.common.BitMatrix
-import org.rstorrent.bootstrap.ProductEngineService
-import org.rstorrent.bootstrap.ProductState
+import org.rstorrent.bootstrap.ProductUiModel
 import org.rstorrent.bootstrap.R
 import org.rstorrent.bootstrap.ShareLinkExport
 import org.rstorrent.bootstrap.ShareLinkRequest
@@ -84,12 +83,10 @@ internal fun torrentShareRequest(torrent: TorrentView): ShareLinkRequest =
  */
 @Composable
 internal fun rememberShareFlow(
-    state: ProductState,
-    service: ProductEngineService?,
+    model: ProductUiModel,
     onMessage: (String) -> Unit,
 ): (ShareLinkRequest, ShareMode) -> Unit {
     val context = LocalContext.current
-    val currentService by rememberUpdatedState(service)
     val currentOnMessage by rememberUpdatedState(onMessage)
     var prompt by remember { mutableStateOf<Pair<ShareLinkRequest, ShareMode>?>(null) }
     var panel by remember { mutableStateOf<ShareLinkExport?>(null) }
@@ -118,7 +115,7 @@ internal fun rememberShareFlow(
         mode: ShareMode,
         peerHint: Boolean,
     ) {
-        currentService?.exportShareLink(request, peerHint) { deliver(it, mode) }
+        model.act { exportShareLink(request, peerHint) { deliver(it, mode) } }
     }
 
     prompt?.let { (request, mode) ->
@@ -127,9 +124,11 @@ internal fun rememberShareFlow(
             onChoice = { include, rememberChoice ->
                 prompt = null
                 if (rememberChoice) {
-                    currentService?.setSharePeerHintChoice(
-                        if (include) SharePeerHintChoice.INCLUDE else SharePeerHintChoice.OMIT,
-                    )
+                    model.act {
+                        setSharePeerHintChoice(
+                            if (include) SharePeerHintChoice.INCLUDE else SharePeerHintChoice.OMIT,
+                        )
+                    }
                 }
                 export(request, mode, include)
             },
@@ -150,8 +149,9 @@ internal fun rememberShareFlow(
         )
     }
 
-    val choice = state.sharePeerHintChoice
+    // The choice is read when a share starts, so it is never a stale capture.
     return { request, mode ->
+        val choice = model.state.sharePeerHintChoice
         when (sharePeerHintDecision(request.privateTorrent, request.metadataAvailable, choice)) {
             SharePeerHintDecision.PROMPT -> prompt = request to mode
             SharePeerHintDecision.INCLUDE -> export(request, mode, peerHint = true)

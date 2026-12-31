@@ -13,6 +13,7 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -229,8 +230,12 @@ private fun SpeedChartCard(
     rangeLabel: String,
     chartHeight: androidx.compose.ui.unit.Dp,
 ) {
-    val rateLines = lines.map { line -> line to seriesRates(line.series, bucketMillis) }
-    val peak = rateLines.flatMap { (_, rates) -> rates.filterNotNull() }.maxOrNull() ?: 0.0
+    // Parsed once per history update: the current rates change far more often.
+    val seriesKey = lines.map(SpeedLine::series)
+    val rates = remember(seriesKey, bucketMillis) { seriesKey.map { seriesRates(it, bucketMillis) } }
+    val rateLines = lines.zip(rates)
+    val peak = remember(rates) { rates.maxOfOrNull { series -> series.maxOfOrNull { it ?: 0.0 } ?: 0.0 } ?: 0.0 }
+    val chartLines = remember(rates, lines.map(SpeedLine::color)) { lines.map(SpeedLine::color).zip(rates) }
     val axisColor = MaterialTheme.colorScheme.outlineVariant
     val mutedText = MaterialTheme.colorScheme.onSurfaceVariant
     Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
@@ -249,7 +254,7 @@ private fun SpeedChartCard(
                 maxLines = 1,
             )
             SpeedChart(
-                rateLines.map { (line, rates) -> line.color to rates },
+                chartLines,
                 peak,
                 axisColor,
                 Modifier.fillMaxWidth().height(chartHeight).padding(vertical = 4.dp),
@@ -263,9 +268,9 @@ private fun SpeedChartCard(
                 Text(stringResource(R.string.speed_now), style = MaterialTheme.typography.labelSmall, color = mutedText)
             }
             Spacer(Modifier.height(12.dp))
-            rateLines.forEachIndexed { index, (line, rates) ->
+            rateLines.forEachIndexed { index, (line, lineRates) ->
                 if (index > 0) HorizontalDivider(Modifier.padding(vertical = 10.dp))
-                SpeedLegendRow(line, rates, bucketMillis)
+                SpeedLegendRow(line, lineRates, bucketMillis)
             }
         }
     }
@@ -277,10 +282,10 @@ private fun SpeedLegendRow(
     rates: List<Double?>,
     bucketMillis: ULong,
 ) {
-    val covered = rates.filterNotNull()
-    val average = if (covered.isEmpty()) 0.0 else covered.average()
-    val peak = covered.maxOrNull() ?: 0.0
-    val total = covered.sum() * bucketMillis.toDouble() / 1_000.0
+    val summary = remember(rates, bucketMillis) { speedSummary(rates, bucketMillis) }
+    val average = summary.average
+    val peak = summary.peak
+    val total = summary.totalBytes
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -329,6 +334,24 @@ private fun SpeedStat(
             softWrap = false,
         )
     }
+}
+
+private data class SpeedSummary(
+    val average: Double,
+    val peak: Double,
+    val totalBytes: Double,
+)
+
+private fun speedSummary(
+    rates: List<Double?>,
+    bucketMillis: ULong,
+): SpeedSummary {
+    val covered = rates.filterNotNull()
+    return SpeedSummary(
+        average = if (covered.isEmpty()) 0.0 else covered.average(),
+        peak = covered.maxOrNull() ?: 0.0,
+        totalBytes = covered.sum() * bucketMillis.toDouble() / 1_000.0,
+    )
 }
 
 /** Converts per-bucket byte counts to bytes per second; null marks an uncovered bucket. */

@@ -114,12 +114,14 @@ internal fun FilesScreen(
     onPage: (UInt) -> Unit,
     focusFile: UInt? = null,
     onFocusShown: () -> Unit = {},
+    /** The rows of [catalog], when the caller has already put them in order. */
+    presented: List<FileView>? = null,
 ) {
     if (catalog == null) {
         ProductLoading(stringResource(R.string.file_catalog_title))
         return
     }
-    val files = remember(catalog.files) { presentedFiles(catalog) }
+    val files = presented ?: remember(catalog.files) { presentedFiles(catalog) }
     var sheetFileId by rememberSaveable { mutableStateOf<String?>(null) }
     val selectionMode = files.any { it.fileId in selection }
     // A file shown from the Library stays marked while the tab is open.
@@ -152,7 +154,7 @@ internal fun FilesScreen(
                 onPage(it)
             }
         }
-        items(files, key = FileView::fileId) { file ->
+        items(files, key = FileView::fileId, contentType = { "file" }) { file ->
             FileRow(
                 file = file,
                 selected = file.fileId in selection,

@@ -4,6 +4,8 @@ package org.rstorrent.bootstrap.ui
 
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.annotation.StringRes
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
@@ -77,8 +79,13 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -99,7 +106,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -107,6 +114,8 @@ import androidx.navigation.navArgument
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.rstorrent.bootstrap.FILE_CATALOG_PAGE_ROWS
 import org.rstorrent.bootstrap.ProductEngineService
@@ -116,7 +125,10 @@ import org.rstorrent.bootstrap.BuildConfig
 import org.rstorrent.bootstrap.R
 import org.rstorrent.bootstrap.ProductNotificationNavigation
 import org.rstorrent.bootstrap.ProductNotificationPreference
+import org.rstorrent.bootstrap.ProductFilesSlice
 import org.rstorrent.bootstrap.ProductState
+import org.rstorrent.bootstrap.ProductUiModel
+import org.rstorrent.bootstrap.ShareLinkRequest
 import org.rstorrent.bootstrap.ExternalIntakeNoticeKind
 import org.rstorrent.bootstrap.ExternalIntakePhase
 import org.rstorrent.bootstrap.ExternalIntakePresentation
@@ -126,11 +138,8 @@ import org.rstorrent.bootstrap.TorrentPresentation
 import org.rstorrent.bootstrap.splitMagnetLinks
 import org.rstorrent.bootstrap.fileShareRequest
 import org.rstorrent.bootstrap.clientSettingsPatch
-import org.rstorrent.bootstrap.presentedClientSettings
-import org.rstorrent.bootstrap.presentedTorrent
 import org.rstorrent.bootstrap.seedStopLimits
 import org.rstorrent.bootstrap.torrentSettingsPatch
-import org.rstorrent.session.uniffi.DiagnosticEvent
 import org.rstorrent.session.uniffi.DiagnosticCategory
 import org.rstorrent.session.uniffi.DiagnosticProfile
 import org.rstorrent.session.uniffi.DiagnosticSeverity
@@ -141,12 +150,20 @@ import org.rstorrent.session.uniffi.ProductFeedbackPreview
 import org.rstorrent.session.uniffi.RemovalDataPolicy
 import org.rstorrent.session.uniffi.SpeedRange
 import org.rstorrent.session.uniffi.StorageRootAvailability
+import org.rstorrent.session.uniffi.StorageSettingsSnapshot
 import org.rstorrent.session.uniffi.TorrentOperationalState
 import org.rstorrent.session.uniffi.TorrentSettingsPatch
 import org.rstorrent.session.uniffi.TorrentView
 import org.rstorrent.bootstrap.ProductAppLanguage
 import java.util.Locale
 
+/**
+ * The product UI.
+ *
+ * [model] is the activity's state holder, with the service already attached
+ * to it. Without one, a model scoped to this composition follows [service],
+ * or presents [stateOverride] as a fixed state through the same slices.
+ */
 @Composable
 fun ProductApp(
     service: ProductEngineService?,
@@ -161,7 +178,7 @@ fun ProductApp(
     onPreviewFeedback: (suspend (Boolean) -> ProductFeedbackPreview?)? = null,
     onOpenPrivacy: () -> Unit = {},
     onConnectChromeExtension: (() -> Unit)? = null,
-    onShutdown: () -> Unit = { service?.shutdownFromUi() },
+    onShutdown: (() -> Unit)? = null,
     themeMode: ProductThemeMode,
     dynamicColor: Boolean,
     onThemeMode: (ProductThemeMode) -> Unit,
@@ -187,38 +204,99 @@ fun ProductApp(
     onDismissCompletedDataReset: (() -> Unit)? = null,
     startDestination: PrimaryDestination = PrimaryDestination.TORRENTS,
     onPrimaryDestination: (PrimaryDestination) -> Unit = {},
+    model: ProductUiModel? = null,
 ) {
     RstorrentTheme(mode = themeMode, dynamicColor = dynamicColor) {
-        val state =
-            if (stateOverride != null) {
-                stateOverride
-            } else if (service == null) {
-                ProductState()
-            } else {
-                val collected by service.state.collectAsStateWithLifecycle()
-                collected
-            }
+        val ui = model ?: rememberProductUiModel(service, stateOverride)
+        // Only the shell's own fields recompose this function; engine ticks
+        // reach the screens through their own slices (Tactical 406).
+        val state by ui.shell.collect()
         val snackbar = remember { SnackbarHostState() }
         val notificationScope = rememberCoroutineScope()
-        val lifecycleControlsEnabled =
-            service != null ||
-                onBackgroundDownloads != null ||
-                onKeepSeedingInBackground != null
-        val pendingSelections =
-            state.torrents.values
-                .filter(TorrentView::awaitingFileSelection)
-                .sortedBy { it.pendingFileSelectionPosition ?: UInt.MAX_VALUE }
-        val pendingSelection = pendingSelections.firstOrNull()
+        val torrentSelection = rememberSaveable { mutableStateOf(emptySet<String>()) }
+        val host = remember { ProductAppHost(torrentSelection) }
+        // The navigation graph keeps this one host, so replace what it reads.
+        host.onSelectStorage = onSelectStorage
+        host.onRepairStorage = onRepairStorage
+        host.onBrowseTorrent = onBrowseTorrent
+        host.onOpenNotificationSettings = onOpenNotificationSettings
+        host.onExportTorrentList = onExportTorrentList
+        host.onImportTorrentList = onImportTorrentList
+        host.onOpenFeedback = onOpenFeedback
+        host.onPreviewFeedback = onPreviewFeedback
+        host.onOpenPrivacy = onOpenPrivacy
+        host.onConnectChromeExtension = onConnectChromeExtension
+        host.onShutdown = onShutdown ?: { ui.act { shutdownFromUi() } }
+        host.onNotificationNavigationConsumed = onNotificationNavigationConsumed
+        host.onUpdateNotificationPreference =
+            onUpdateNotificationPreference ?: { preference, enabled ->
+                ui.act { setNotificationPreference(preference, enabled) }
+            }
+        host.onBackgroundDownloads =
+            onBackgroundDownloads ?: { ui.act { setBackgroundDownloadsEnabled(it) } }
+        host.onKeepSeedingInBackground =
+            onKeepSeedingInBackground ?: { ui.act { setKeepSeedingInBackground(it) } }
+        host.onUnmeteredNetworksOnly =
+            onUnmeteredNetworksOnly ?: { ui.act { setUnmeteredNetworksOnly(it) } }
+        host.onThemeMode = onThemeMode
+        host.onDynamicColor = onDynamicColor
+        host.onUpdateClientSettings =
+            onUpdateClientSettings ?: { ui.act { updateClientSettings(it) } }
+        host.onUpdateTorrentSettings =
+            onUpdateTorrentSettings ?: { torrentId, patch ->
+                ui.act { updateTorrentSettings(torrentId, patch) }
+            }
+        host.onResetClientSettings = onResetClientSettings ?: { ui.act { resetClientSettings() } }
+        host.onClearAllData = onClearAllData ?: { ui.act { clearAllData(it) } }
+        host.onMessage = { message ->
+            notificationScope.launch {
+                snackbar.currentSnackbarData?.dismiss()
+                snackbar.showSnackbar(
+                    message,
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Long,
+                )
+            }
+        }
+        host.onNotice = { message -> notificationScope.launch { snackbar.showSnackbar(message) } }
+        host.onUndoableAction = { message, undoLabel, undo ->
+            notificationScope.launch {
+                snackbar.currentSnackbarData?.dismiss()
+                val result =
+                    snackbar.showSnackbar(
+                        message,
+                        actionLabel = undoLabel,
+                        duration = SnackbarDuration.Long,
+                    )
+                if (result == SnackbarResult.ActionPerformed) undo()
+            }
+        }
+        host.notificationsGranted = notificationsGranted
+        host.themeMode = themeMode
+        host.dynamicColor = dynamicColor
+        host.notificationNavigation = notificationNavigation
+        host.canExportTorrentList = onExportTorrentList != null
+        host.canImportTorrentList = onImportTorrentList != null
+        host.canConnectChromeExtension = onConnectChromeExtension != null
+        host.lifecycleControlsProvided =
+            onBackgroundDownloads != null || onKeepSeedingInBackground != null
+        host.dataManagementProvided = onResetClientSettings != null || onClearAllData != null
+
+        val pendingSelection = state.pendingSelection?.torrent
         val externalIntakeNotice =
             state.externalIntakeNotice?.let { externalIntakeNoticeText(it.kind) }
-        DisposableEffect(service, pendingSelection?.torrentId) {
-            if (pendingSelection == null) {
-                service?.clearPendingFileSelection()
-            } else {
-                service?.presentPendingFileSelection(pendingSelection.torrentId, 0U)
-            }
-            onDispose { service?.clearPendingFileSelection() }
-        }
+        PresentationLease(
+            model = ui,
+            request = pendingSelection?.torrentId,
+            present = { leased, torrentId ->
+                if (torrentId == null) {
+                    leased.clearPendingFileSelection()
+                } else {
+                    leased.presentPendingFileSelection(torrentId, 0U)
+                }
+            },
+            release = { it.clearPendingFileSelection() },
+        )
         LaunchedEffect(state.externalIntakeNotice?.sequence, externalIntakeNotice) {
             externalIntakeNotice?.let { snackbar.showSnackbar(it) }
         }
@@ -227,7 +305,7 @@ fun ProductApp(
         LaunchedEffect(state.alreadyPresentNotice?.sequence) {
             val notice = state.alreadyPresentNotice ?: return@LaunchedEffect
             // Consume the notice so a recreated UI does not show it again.
-            service?.clearAlreadyPresentNotice(notice.sequence)
+            ui.act { clearAlreadyPresentNotice(notice.sequence) }
             notificationScope.launch {
                 snackbar.currentSnackbarData?.dismiss()
                 val archived = notice.archivedTorrentIds
@@ -252,10 +330,13 @@ fun ProductApp(
                         duration = SnackbarDuration.Long,
                     )
                 if (result == SnackbarResult.ActionPerformed) {
-                    service?.restoreArchive(
-                        archived,
-                        resume = if (notice.resumeOnRestore) archived else emptyList(),
-                    )
+                    // The service bound when Restore is tapped, not when the notice came.
+                    ui.act {
+                        restoreArchive(
+                            archived,
+                            resume = if (notice.resumeOnRestore) archived else emptyList(),
+                        )
+                    }
                 }
             }
         }
@@ -264,7 +345,7 @@ fun ProductApp(
         LaunchedEffect(torrentListNotice?.sequence, torrentListMessage) {
             // Summaries stay until their dialog is dismissed; messages show once.
             val message = torrentListMessage ?: return@LaunchedEffect
-            torrentListNotice?.sequence?.let { service?.clearTorrentListNotice(it) }
+            torrentListNotice?.sequence?.let { sequence -> ui.act { clearTorrentListNotice(sequence) } }
             notificationScope.launch {
                 snackbar.currentSnackbarData?.dismiss()
                 snackbar.showSnackbar(
@@ -277,7 +358,7 @@ fun ProductApp(
         LaunchedEffect(state.torrentCommandFailure?.sequence) {
             val failure = state.torrentCommandFailure ?: return@LaunchedEffect
             // Consume the failure so a recreated UI does not show it again.
-            service?.clearTorrentCommandFailure(failure.sequence)
+            ui.act { clearTorrentCommandFailure(failure.sequence) }
             notificationScope.launch {
                 // Replace a shown failure instead of queueing behind it.
                 snackbar.currentSnackbarData?.dismiss()
@@ -299,117 +380,7 @@ fun ProductApp(
                 navController.showPrimary(startDestination)
             }
         }
-        val entry by navController.currentBackStackEntryAsState()
-        val primary = PrimaryDestination.forRoute(entry?.destination?.route)
-        LaunchedEffect(primary) { primary?.let(onPrimaryDestination) }
-        var torrentSelectionMode by remember { mutableStateOf(false) }
-        val navigation =
-            primary?.takeUnless {
-                it == PrimaryDestination.TORRENTS && torrentSelectionMode
-            }
-        PrimaryNavigationScaffold(navigation, onSelect = { navController.showPrimary(it) }) {
-            Surface(modifier = Modifier.fillMaxSize()) {
-                ProductNavHost(
-                    navController = navController,
-                    onTorrentSelectionMode = { torrentSelectionMode = it },
-                    onShutdown = onShutdown,
-                    state = state,
-                    service = service,
-                    onSelectStorage = onSelectStorage,
-                    onRepairStorage = onRepairStorage,
-                    onBrowseTorrent = onBrowseTorrent,
-                    notificationsGranted = notificationsGranted,
-                    onRequestNotifications = onRequestNotifications,
-                    onOpenNotificationSettings = onOpenNotificationSettings,
-                    onExportTorrentList = onExportTorrentList,
-                    onImportTorrentList = onImportTorrentList,
-                    onOpenFeedback = onOpenFeedback,
-                    onPreviewFeedback = onPreviewFeedback,
-                    onOpenPrivacy = onOpenPrivacy,
-                    onConnectChromeExtension = onConnectChromeExtension,
-                    notificationNavigation = notificationNavigation,
-                    onNotificationNavigationConsumed = onNotificationNavigationConsumed,
-                    onNotificationNavigationFallback = { message ->
-                        notificationScope.launch { snackbar.showSnackbar(message) }
-                    },
-                    onMessage = { message ->
-                        notificationScope.launch {
-                            snackbar.currentSnackbarData?.dismiss()
-                            snackbar.showSnackbar(
-                                message,
-                                withDismissAction = true,
-                                duration = SnackbarDuration.Long,
-                            )
-                        }
-                    },
-                    onUndoableAction = { message, undoLabel, undo ->
-                        notificationScope.launch {
-                            snackbar.currentSnackbarData?.dismiss()
-                            val result =
-                                snackbar.showSnackbar(
-                                    message,
-                                    actionLabel = undoLabel,
-                                    duration = SnackbarDuration.Long,
-                                )
-                            if (result == SnackbarResult.ActionPerformed) undo()
-                        }
-                    },
-                    onUpdateNotificationPreference =
-                        onUpdateNotificationPreference ?: { preference, enabled ->
-                            service?.setNotificationPreference(preference, enabled)
-                            Unit
-                        },
-                    onBackgroundDownloads =
-                        onBackgroundDownloads ?: {
-                            service?.setBackgroundDownloadsEnabled(it)
-                            Unit
-                        },
-                    onKeepSeedingInBackground =
-                        onKeepSeedingInBackground ?: {
-                            service?.setKeepSeedingInBackground(it)
-                            Unit
-                        },
-                    lifecycleControlsEnabled = lifecycleControlsEnabled,
-                    onUnmeteredNetworksOnly =
-                        onUnmeteredNetworksOnly ?: {
-                            service?.setUnmeteredNetworksOnly(it)
-                            Unit
-                        },
-                    themeMode = themeMode,
-                    dynamicColor = dynamicColor,
-                    onThemeMode = onThemeMode,
-                    onDynamicColor = onDynamicColor,
-                    onUpdateClientSettings =
-                        onUpdateClientSettings ?: {
-                            service?.updateClientSettings(it)
-                            Unit
-                        },
-                    onUpdateTorrentSettings =
-                        onUpdateTorrentSettings ?: { torrentId, patch ->
-                            service?.updateTorrentSettings(torrentId, patch)
-                            Unit
-                        },
-                    dataManagementEnabled =
-                        service != null ||
-                            onResetClientSettings != null ||
-                            onClearAllData != null,
-                    onResetClientSettings =
-                        onResetClientSettings ?: {
-                            service?.resetClientSettings()
-                            Unit
-                        },
-                    onClearAllData =
-                        onClearAllData ?: {
-                            service?.clearAllData(it)
-                            Unit
-                        },
-                )
-            }
-            SnackbarHost(
-                hostState = snackbar,
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) { data -> SwipeableSnackbar(data) }
-        }
+        ProductScreens(navController, ui, host, snackbar, onPrimaryDestination)
         state.productSummary
             ?.takeIf { it.disclosureVersion < 1U }
             ?.let {
@@ -437,10 +408,8 @@ fun ProductApp(
                     },
                     confirmButton = {
                         TextButton(
-                            enabled = service != null,
-                            onClick = {
-                                service?.acknowledgeProductDisclosure(statisticsEnabled)
-                            },
+                            enabled = state.connected,
+                            onClick = { ui.act { acknowledgeProductDisclosure(statisticsEnabled) } },
                         ) {
                             Text(stringResource(R.string.action_save_continue))
                         }
@@ -463,60 +432,59 @@ fun ProductApp(
                 onRepairStorage = onRepairStorage,
                 onConfirm =
                     onConfirmExternalIntake ?: {
-                        service?.confirmExternalIntake(it, awaitFileSelection = false)
-                        Unit
+                        ui.act { confirmExternalIntake(it, awaitFileSelection = false) }
                     },
                 rootLabel = state.storageRootLabel ?: stringResource(R.string.download_folder),
-                onChooseFiles = onChooseExternalFiles ?: {
-                    service?.confirmExternalIntake(it, awaitFileSelection = true)
-                    Unit
-                },
-                onRetry =
-                    onRetryExternalIntake ?: {
-                        service?.retryExternalIntake(it)
-                        Unit
+                onChooseFiles =
+                    onChooseExternalFiles ?: {
+                        ui.act { confirmExternalIntake(it, awaitFileSelection = true) }
                     },
-                onCancel =
-                    onCancelExternalIntake ?: {
-                        service?.cancelExternalIntake(it)
-                        Unit
-                    },
+                onRetry = onRetryExternalIntake ?: { ui.act { retryExternalIntake(it) } },
+                onCancel = onCancelExternalIntake ?: { ui.act { cancelExternalIntake(it) } },
             )
         }
-        pendingSelection?.takeIf {
+        state.pendingSelection?.takeIf {
             state.dataReset == null && state.quickAddsInFlight == 0 &&
                 state.externalIntake?.phase != ExternalIntakePhase.SUBMITTING
-        }?.let { torrent ->
+        }?.let { pending ->
+            val torrent = pending.torrent
             val root = state.storage?.roots?.singleOrNull { it.rootId == torrent.storageRoot }
             val rootReady =
                 root?.availability == StorageRootAvailability.AVAILABLE &&
                     (root.rootId != state.storage?.defaultRoot || state.storageRootReady)
+            // The selection's own page: an open Files tab holds another lease
+            // on the same torrent and may be at a different page.
+            val files by
+                remember(ui, torrent.torrentId) { ui.pendingSelectionFiles(torrent.torrentId) }
+                    .collect()
             PendingFileSelectionDialog(
                 torrent = torrent,
-                files = state.files[torrent.torrentId],
+                files = files,
                 rootLabel = root?.label ?: state.storageRootLabel ?: stringResource(R.string.download_folder),
                 rootReady = rootReady,
-                queuedCount = (pendingSelections.size - 1).coerceAtLeast(0),
+                queuedCount = pending.queuedCount,
                 error = state.error?.let { productErrorText(it) },
-                onPage = { service?.presentPendingFileSelection(torrent.torrentId, it) },
+                onPage = { offset -> ui.act { presentPendingFileSelection(torrent.torrentId, offset) } },
                 onRepairRoot = {
                     if (root == null) onSelectStorage() else onRepairStorage(root.rootId)
                 },
                 onConfirm = { draft, disableFuture ->
                     torrent.fileCatalogId?.let { catalogId ->
-                        service?.confirmPendingFileSelection(
-                            torrent.torrentId,
-                            catalogId,
-                            draft.base,
-                            draft.compactOverrides(),
-                            disableFuture,
-                        )
+                        ui.act {
+                            confirmPendingFileSelection(
+                                torrent.torrentId,
+                                catalogId,
+                                draft.base,
+                                draft.compactOverrides(),
+                                disableFuture,
+                            )
+                        }
                     }
                 },
                 onDownloadAll = { disableFuture ->
-                    service?.downloadAllPendingAdd(torrent.torrentId, disableFuture)
+                    ui.act { downloadAllPendingAdd(torrent.torrentId, disableFuture) }
                 },
-                onCancel = { service?.cancelPendingAdd(torrent.torrentId) },
+                onCancel = { ui.act { cancelPendingAdd(torrent.torrentId) } },
             )
         }
         // Shown after any file choices the added torrents asked for.
@@ -526,7 +494,7 @@ fun ProductApp(
             }?.let { notice ->
                 TorrentAddSummaryDialog(
                     summary = notice.summary,
-                    onDismiss = { service?.clearTorrentListNotice(notice.sequence) },
+                    onDismiss = { ui.act { clearTorrentListNotice(notice.sequence) } },
                 )
             }
         state.companionPairing?.takeIf { state.dataReset == null }?.let { pairing ->
@@ -549,14 +517,14 @@ fun ProductApp(
                 },
                 confirmButton = {
                     TextButton(
-                        onClick = { service?.approveCompanionPairing(pairing.requestId) },
+                        onClick = { ui.act { approveCompanionPairing(pairing.requestId) } },
                     ) {
                         Text(stringResource(R.string.action_approve))
                     }
                 },
                 dismissButton = {
                     TextButton(
-                        onClick = { service?.rejectCompanionPairing(pairing.requestId) },
+                        onClick = { ui.act { rejectCompanionPairing(pairing.requestId) } },
                     ) {
                         Text(stringResource(R.string.action_reject))
                     }
@@ -566,23 +534,137 @@ fun ProductApp(
         state.dataReset?.let { reset ->
             ProductDataResetDialog(
                 reset = reset,
-                onRetry =
-                    onRetryDataReset ?: {
-                        service?.retryDataReset()
-                        Unit
-                    },
+                onRetry = onRetryDataReset ?: { ui.act { retryDataReset() } },
                 onFinishKeepingFiles =
                     onFinishDataResetKeepingFiles ?: {
-                        service?.finishDataResetKeepingRemainingFiles()
-                        Unit
+                        ui.act { finishDataResetKeepingRemainingFiles() }
                     },
-                onDone =
-                    onDismissCompletedDataReset ?: {
-                        service?.dismissCompletedDataReset()
-                        Unit
-                    },
+                onDone = onDismissCompletedDataReset ?: { ui.act { dismissCompletedDataReset() } },
             )
         }
+    }
+}
+
+/**
+ * A model for a composition that was given none. A fixed state is derived
+ * inline so that a change is presented without waiting on another thread.
+ */
+@Composable
+private fun rememberProductUiModel(
+    service: ProductEngineService?,
+    stateOverride: ProductState?,
+): ProductUiModel {
+    val fixed = stateOverride != null
+    val model =
+        remember(fixed) {
+            ProductUiModel(if (fixed) Dispatchers.Unconfined else Dispatchers.Default)
+        }
+    DisposableEffect(model) { onDispose { model.close() } }
+    if (stateOverride != null) {
+        val source =
+            remember(model) {
+                MutableStateFlow(stateOverride).also { model.follow(it, connected = false) }
+            }
+        SideEffect { source.value = stateOverride }
+    } else {
+        // The activity attaches its own model before composing; this one
+        // follows the service from the first applied frame.
+        DisposableEffect(model, service) {
+            model.attach(service)
+            onDispose {}
+        }
+    }
+    return model
+}
+
+/**
+ * What the screens need from the activity. One instance lives as long as the
+ * app content, so the navigation graph captures it and is built once
+ * (Tactical 406). Callbacks are replaced in place and the latest is the one
+ * invoked; values that change what a screen shows are snapshot state.
+ */
+@Stable
+internal class ProductAppHost(
+    torrentSelection: MutableState<Set<String>>,
+) {
+    var onSelectStorage: () -> Unit = {}
+    var onRepairStorage: (String) -> Unit = {}
+    var onBrowseTorrent: (Boolean) -> Unit = {}
+    var onOpenNotificationSettings: () -> Unit = {}
+    var onExportTorrentList: (() -> Unit)? = null
+    var onImportTorrentList: (() -> Unit)? = null
+    var onOpenFeedback: (Boolean, String) -> Unit = { _, _ -> }
+    var onPreviewFeedback: (suspend (Boolean) -> ProductFeedbackPreview?)? = null
+    var onOpenPrivacy: () -> Unit = {}
+    var onConnectChromeExtension: (() -> Unit)? = null
+    var onShutdown: () -> Unit = {}
+    var onNotificationNavigationConsumed: (Long) -> Unit = {}
+    var onUpdateNotificationPreference: (ProductNotificationPreference, Boolean) -> Unit = { _, _ -> }
+    var onBackgroundDownloads: (Boolean) -> Unit = {}
+    var onKeepSeedingInBackground: (Boolean) -> Unit = {}
+    var onUnmeteredNetworksOnly: (Boolean) -> Unit = {}
+    var onThemeMode: (ProductThemeMode) -> Unit = {}
+    var onDynamicColor: (Boolean) -> Unit = {}
+    var onUpdateClientSettings: (ClientSettingsPatch) -> Unit = {}
+    var onUpdateTorrentSettings: (String, TorrentSettingsPatch) -> Unit = { _, _ -> }
+    var onResetClientSettings: () -> Unit = {}
+    var onClearAllData: (Boolean) -> Unit = {}
+
+    /** Replaces a shown message; the user can dismiss it. */
+    var onMessage: (String) -> Unit = {}
+
+    /** Queues behind a shown message. */
+    var onNotice: (String) -> Unit = {}
+    var onUndoableAction: (message: String, undoLabel: String, undo: () -> Unit) -> Unit = { _, _, _ -> }
+
+    var notificationsGranted by mutableStateOf(false)
+    var themeMode by mutableStateOf(ProductThemeMode.SYSTEM)
+    var dynamicColor by mutableStateOf(true)
+    var notificationNavigation by mutableStateOf<ProductNotificationNavigation?>(null)
+    var canExportTorrentList by mutableStateOf(false)
+    var canImportTorrentList by mutableStateOf(false)
+    var canConnectChromeExtension by mutableStateOf(false)
+
+    /** The activity handles these itself, so they work without a bound service. */
+    var lifecycleControlsProvided by mutableStateOf(false)
+    var dataManagementProvided by mutableStateOf(false)
+
+    /**
+     * The Torrents selection. The primary navigation reads it too, so the
+     * selection bar and the navigation swap in the same frame.
+     */
+    var torrentSelection by torrentSelection
+
+    /** Torrents whose removal is being confirmed. */
+    var removeTargets by mutableStateOf(emptySet<String>())
+}
+
+/** The screens inside the primary navigation, with the snackbar above the bar. */
+@Composable
+private fun ProductScreens(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+    snackbar: SnackbarHostState,
+    onPrimaryDestination: (PrimaryDestination) -> Unit,
+) {
+    val entry by navController.currentBackStackEntryAsState()
+    val primary = PrimaryDestination.forRoute(entry?.destination?.route)
+    val currentOnPrimaryDestination by rememberUpdatedState(onPrimaryDestination)
+    LaunchedEffect(primary) { primary?.let(currentOnPrimaryDestination) }
+    // The selection bar replaces the primary navigation while it is shown.
+    val navigation =
+        primary?.takeUnless {
+            it == PrimaryDestination.TORRENTS && host.torrentSelection.isNotEmpty()
+        }
+    PrimaryNavigationScaffold(navigation, onSelect = { navController.showPrimary(it) }) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            ProductNavHost(navController, model, host)
+        }
+        SnackbarHost(
+            hostState = snackbar,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) { data -> SwipeableSnackbar(data) }
     }
 }
 
@@ -831,68 +913,960 @@ private fun externalIntakeNoticeText(kind: ExternalIntakeNoticeKind): String =
 @Composable
 private fun ProductNavHost(
     navController: NavHostController,
-    onTorrentSelectionMode: (Boolean) -> Unit,
-    onShutdown: () -> Unit,
-    state: ProductState,
-    service: ProductEngineService?,
-    onSelectStorage: () -> Unit,
-    onRepairStorage: (String) -> Unit,
-    onBrowseTorrent: (Boolean) -> Unit,
-    notificationsGranted: Boolean,
-    onRequestNotifications: () -> Unit,
-    onOpenNotificationSettings: () -> Unit,
-    onExportTorrentList: (() -> Unit)?,
-    onImportTorrentList: (() -> Unit)?,
-    onOpenFeedback: (Boolean, String) -> Unit,
-    onPreviewFeedback: (suspend (Boolean) -> ProductFeedbackPreview?)?,
-    onOpenPrivacy: () -> Unit,
-    onConnectChromeExtension: (() -> Unit)?,
-    notificationNavigation: ProductNotificationNavigation?,
-    onNotificationNavigationConsumed: (Long) -> Unit,
-    onNotificationNavigationFallback: (String) -> Unit,
-    onMessage: (String) -> Unit,
-    onUndoableAction: (message: String, undoLabel: String, undo: () -> Unit) -> Unit,
-    onUpdateNotificationPreference: (ProductNotificationPreference, Boolean) -> Unit,
-    onBackgroundDownloads: (Boolean) -> Unit,
-    onKeepSeedingInBackground: (Boolean) -> Unit,
-    lifecycleControlsEnabled: Boolean,
-    onUnmeteredNetworksOnly: (Boolean) -> Unit,
-    themeMode: ProductThemeMode,
-    dynamicColor: Boolean,
-    onThemeMode: (ProductThemeMode) -> Unit,
-    onDynamicColor: (Boolean) -> Unit,
-    onUpdateClientSettings: (ClientSettingsPatch) -> Unit,
-    onUpdateTorrentSettings: (String, TorrentSettingsPatch) -> Unit,
-    dataManagementEnabled: Boolean,
-    onResetClientSettings: () -> Unit,
-    onClearAllData: (Boolean) -> Unit,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    // The graph captures only these three stable objects, so it is built once
+    // and no engine tick rebuilds it; each route reads its own slices.
+    val graph: NavGraphBuilder.() -> Unit =
+        remember(navController, model, host) { { productGraph(navController, model, host) } }
+    // Screens change at once: the default 700 ms fade also left the leaving
+    // screen on top to take the touches meant for the one below.
+    NavHost(
+        navController = navController,
+        startDestination = ProductRoutes.TORRENTS,
+        modifier = Modifier.fillMaxSize(),
+        enterTransition = { EnterTransition.None },
+        exitTransition = { ExitTransition.None },
+        popEnterTransition = { EnterTransition.None },
+        popExitTransition = { ExitTransition.None },
+        builder = graph,
+    )
+    ProductNavigationEffects(navController, model, host)
+    RemoveTorrentsDialog(navController, model, host)
+}
+
+private fun NavGraphBuilder.productGraph(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    composable(ProductRoutes.MEDIA_LIBRARY) { LibraryRoute(navController, model, host) }
+    composable(ProductRoutes.TORRENTS) { TorrentsRoute(navController, model, host) }
+    composable(
+        ProductRoutes.DETAIL,
+        arguments =
+            listOf(
+                navArgument("file") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+            ),
+    ) { entry ->
+        val torrentId = requireNotNull(entry.arguments?.getString("torrentId"))
+        val focusFile = entry.arguments?.getString("file")?.toUIntOrNull()
+        // A notification can swap the torrent under the same entry.
+        key(torrentId) {
+            TorrentDetailRoute(torrentId, focusFile, entry.id, navController, model, host)
+        }
+    }
+    composable(ProductRoutes.SPEED) { SpeedRoute(navController, model) }
+    composable(ProductRoutes.DHT) { DhtRoute(navController, model) }
+    composable(ProductRoutes.LOGS) { LogsShell(model, navController::popBackStack) }
+    composable(ProductRoutes.SETTINGS) { SettingsHub(navController) }
+    composable(ProductRoutes.SETTINGS_STORAGE) { StorageSettingsRoute(navController, model, host) }
+    composable(ProductRoutes.SETTINGS_SPEED) { SpeedLimitSettingsRoute(navController, model, host) }
+    composable(ProductRoutes.SETTINGS_NOTIFICATIONS) {
+        NotificationSettingsRoute(navController, model, host)
+    }
+    composable(ProductRoutes.SETTINGS_NETWORK) { NetworkSettingsRoute(navController, model, host) }
+    composable(ProductRoutes.SETTINGS_POWER) { PowerSettingsRoute(navController, model, host) }
+    composable(ProductRoutes.SETTINGS_LANGUAGE) { LanguageSettingsRoute(navController) }
+    composable(ProductRoutes.SETTINGS_ADVANCED) { AdvancedSettingsRoute(navController, model, host) }
+}
+
+/** Navigation that the state asks for: a tapped notification, an add from another app. */
+@Composable
+private fun ProductNavigationEffects(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val ready by model.ready.collect()
+    val externalIntakeId by model.externalIntakeId.collect()
+    val notificationNavigation = host.notificationNavigation
+    val torrentMissingMessage = stringResource(R.string.notification_torrent_missing)
+    val folderMissingMessage = stringResource(R.string.notification_folder_missing)
+    LaunchedEffect(
+        notificationNavigation?.sequence,
+        ready,
+        torrentMissingMessage,
+        folderMissingMessage,
+    ) {
+        val target = notificationNavigation ?: return@LaunchedEffect
+        if (!ready) return@LaunchedEffect
+        val state = model.state
+        when (target) {
+            is ProductNotificationNavigation.Torrent -> {
+                if (target.torrentId in state.torrents) {
+                    navController.navigate(ProductRoutes.detail(target.torrentId)) {
+                        launchSingleTop = true
+                    }
+                } else {
+                    navController.showPrimary(PrimaryDestination.TORRENTS, restoreState = false)
+                    host.onNotice(torrentMissingMessage)
+                }
+            }
+            is ProductNotificationNavigation.StorageRepair -> {
+                navController.navigate(ProductRoutes.SETTINGS_STORAGE) { launchSingleTop = true }
+                if (
+                    target.rootId != null &&
+                    state.storage?.roots?.none { it.rootId == target.rootId } == true
+                ) {
+                    host.onNotice(folderMissingMessage)
+                }
+            }
+        }
+        host.onNotificationNavigationConsumed(target.sequence)
+    }
+    LaunchedEffect(externalIntakeId) {
+        if (externalIntakeId != null) {
+            navController.showPrimary(PrimaryDestination.TORRENTS, restoreState = false)
+        }
+    }
+}
+
+@Composable
+private fun RemoveTorrentsDialog(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val targets = host.removeTargets
+    if (targets.isEmpty()) return
+    val remove = { policy: RemovalDataPolicy ->
+        model.act { targets.forEach { removeTorrent(it, policy) } }
+        // Deleting data can keep the torrent listed for a while, so leave
+        // its detail now; the library shows the removal and any failure.
+        val shown = navController.currentBackStackEntry?.arguments?.getString("torrentId")
+        if (shown in targets) navController.popBackStack()
+        host.removeTargets = emptySet()
+    }
+    RemoveDialog(
+        count = targets.size,
+        onDismiss = { host.removeTargets = emptySet() },
+        onKeep = { remove(RemovalDataPolicy.KEEP) },
+        onDelete = { remove(RemovalDataPolicy.DELETE_DATA) },
+    )
+}
+
+private fun addMagnet(
+    model: ProductUiModel,
+    text: String,
+    chooseFiles: Boolean,
+) {
+    val magnets = splitMagnetLinks(text)
+    model.act {
+        if (magnets.size <= 1) {
+            addMagnet(
+                text,
+                startContent = true,
+                awaitFileSelection = chooseFiles,
+                downloadAll = !chooseFiles,
+            )
+        } else {
+            addMagnets(
+                magnets,
+                startContent = true,
+                awaitFileSelection = chooseFiles,
+                downloadAll = !chooseFiles,
+                summarize = true,
+            )
+        }
+    }
+}
+
+private fun browseTorrent(
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    host.onBrowseTorrent(model.state.storage?.showFileSelection ?: true)
+}
+
+/** Debug builds only: public sample torrents for manual testing. */
+private fun testTorrentAdder(model: ProductUiModel): ((List<TestTorrent>) -> Unit)? =
+    if (BuildConfig.DEBUG) {
+        { torrents ->
+            // Follow the file selection setting like any other add.
+            val chooseFiles = model.state.storage?.showFileSelection ?: true
+            model.act {
+                addMagnets(
+                    torrents.map { it.magnet },
+                    awaitFileSelection = chooseFiles,
+                    downloadAll = !chooseFiles,
+                )
+            }
+        }
+    } else {
+        null
+    }
+
+private fun shareTorrent(
+    model: ProductUiModel,
+    share: (ShareLinkRequest, ShareMode) -> Unit,
+    torrentId: String,
+    mode: ShareMode,
+) {
+    model.state.torrents[torrentId]?.let { share(torrentShareRequest(it), mode) }
+}
+
+/**
+ * Android confirms clipboard writes itself; a copy for one private torrent
+ * also says the link only works for members of its tracker.
+ */
+private fun privateCopyNotice(
+    model: ProductUiModel,
+    host: ProductAppHost,
+    torrentIds: List<String>,
+    message: String,
+): (() -> Unit)? =
+    torrentIds.singleOrNull()
+        ?.let { model.state.torrents[it] }
+        ?.takeIf(TorrentView::privateTorrent)
+        ?.let { { host.onMessage(message) } }
+
+@Composable
+private fun LibraryRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    var addOpen by rememberSaveable { mutableStateOf(false) }
+    MediaLibraryScreen(
+        model = model,
+        onOpenTorrent = { navController.navigate(ProductRoutes.detail(it)) },
+        onShowInTorrent = {
+            navController.navigate(ProductRoutes.detail(it.torrentId, it.fileIndex))
+        },
+        onPlay = { model.act { playLibraryMedia(it) } },
+        onOpenWith = { model.act { openLibraryMedia(it) } },
+        onOpenFolder = { model.act { openLibraryFolder(it) } },
+        onAdd = { addOpen = true },
+        onPause = { model.act { pause(it) } },
+        onResume = { model.act { resume(it) } },
+        onSelectStorage = { host.onSelectStorage() },
+        onAddTestTorrents = remember(model) { testTorrentAdder(model) },
+        onSpeed = { navController.navigate(ProductRoutes.SPEED) },
+        onDht = { navController.navigate(ProductRoutes.DHT) },
+        onLogs = { navController.navigate(ProductRoutes.LOGS) },
+        onSettings = { navController.navigate(ProductRoutes.SETTINGS) },
+        onShutdown = { host.onShutdown() },
+    )
+    if (addOpen) {
+        val ready by model.ready.collect()
+        AddTorrentDialog(
+            enabled = ready,
+            onDismiss = { addOpen = false },
+            onAddMagnet = { magnet, chooseFiles ->
+                addMagnet(model, magnet, chooseFiles)
+                addOpen = false
+            },
+            onBrowse = {
+                addOpen = false
+                browseTorrent(model, host)
+            },
+        )
+    }
+}
+
+@Composable
+private fun TorrentsRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
 ) {
     val resources = LocalContext.current.resources
     val undoLabel = stringResource(R.string.action_undo)
     val privateMagnetCopied = stringResource(R.string.copied_private_magnet)
-    val share = rememberShareFlow(state, service, onMessage)
+    val share = rememberShareFlow(model) { host.onMessage(it) }
+    TorrentsScreen(
+        model = model,
+        selection = host.torrentSelection,
+        onSelectionChange = { host.torrentSelection = it },
+        notificationsGranted = host.notificationsGranted,
+        onEnableBackgroundDownloads = { host.onBackgroundDownloads(true) },
+        backgroundControlsEnabled = lifecycleControlsEnabled(model, host),
+        onSelectStorage = { host.onSelectStorage() },
+        onRepairStorage = { host.onRepairStorage(it) },
+        onOpenTorrent = { navController.navigate(ProductRoutes.detail(it)) },
+        onAddMagnet = { text, chooseFiles -> addMagnet(model, text, chooseFiles) },
+        onBrowseTorrent = { browseTorrent(model, host) },
+        onAddTestTorrents = remember(model) { testTorrentAdder(model) },
+        onPause = { model.act { pause(it) } },
+        onResume = { model.act { resume(it) } },
+        onMoveTop = { model.act { moveDownloadsToTop(it) } },
+        onMoveBottom = { model.act { moveDownloadsToBottom(it) } },
+        onForceRecheck = { model.act { forceRecheck(it) } },
+        onCopyMagnets = { ids ->
+            model.act { copyMagnets(ids, privateCopyNotice(model, host, ids, privateMagnetCopied)) }
+        },
+        onCopyShareLink = { shareTorrent(model, share, it, ShareMode.COPY) },
+        onShareLink = { shareTorrent(model, share, it, ShareMode.SEND) },
+        onShowQrCode = { shareTorrent(model, share, it, ShareMode.PANEL) },
+        onArchive = { ids ->
+            // Archiving pauses; undo resumes the torrents that were running.
+            val torrents = model.state.torrents
+            val wasRunning = ids.filter { torrents[it]?.runningBeforeArchive() == true }
+            model.act { archive(ids) }
+            // Undo reaches the service bound when it is tapped.
+            host.onUndoableAction(
+                resources.getQuantityString(R.plurals.library_archived_count, ids.size, ids.size),
+                undoLabel,
+            ) { model.act { restoreArchive(ids, resume = wasRunning) } }
+        },
+        onRestore = { ids ->
+            model.act { restoreArchive(ids) }
+            host.onUndoableAction(
+                resources.getQuantityString(R.plurals.library_restored_count, ids.size, ids.size),
+                undoLabel,
+            ) { model.act { archive(ids) } }
+        },
+        onRemove = { host.removeTargets = it },
+        onSpeed = { navController.navigate(ProductRoutes.SPEED) },
+        onDht = { navController.navigate(ProductRoutes.DHT) },
+        onLogs = { navController.navigate(ProductRoutes.LOGS) },
+        onSettings = { navController.navigate(ProductRoutes.SETTINGS) },
+        onShutdown = { host.onShutdown() },
+    )
+}
 
-    fun shareTorrent(
-        torrentId: String,
-        mode: ShareMode,
-    ) {
-        state.torrents[torrentId]?.let { share(torrentShareRequest(it), mode) }
+/** Background controls work through a bound service or the activity's own handlers. */
+@Composable
+private fun lifecycleControlsEnabled(
+    model: ProductUiModel,
+    host: ProductAppHost,
+): Boolean {
+    val connected by model.connected.collect()
+    return connected || host.lifecycleControlsProvided
+}
+
+@Composable
+private fun TorrentDetailRoute(
+    torrentId: String,
+    focusFile: UInt?,
+    ownerToken: String,
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val detail by remember(model, torrentId) { model.torrent(torrentId) }.collect()
+    val torrent = detail.torrent
+    // The service is replaced when the activity returns after a lifecycle
+    // stop; select on each one.
+    val service by model.service.collectAsState()
+    LaunchedEffect(torrentId, service) { service?.selectTorrent(torrentId) }
+    // Leave once the loaded library no longer has this torrent, however
+    // it was removed. Skip while not loaded so a reconnect stays here.
+    LaunchedEffect(detail.gone) {
+        if (detail.gone) navController.popBackStack(ProductRoutes.DETAIL, inclusive = true)
     }
+    val privateMagnetCopied = stringResource(R.string.copied_private_magnet)
+    val share = rememberShareFlow(model) { host.onMessage(it) }
+    TorrentDetailScreen(
+        model = model,
+        torrentId = torrentId,
+        ownerToken = ownerToken,
+        focusFile = focusFile,
+        torrent = torrent,
+        onBack = navController::popBackStack,
+        onPause = { model.act { pause(torrentId) } },
+        onResume = { model.act { resume(torrentId) } },
+        onForceRecheck = { model.act { forceRecheck(torrentId) } },
+        onMoveTop = { model.act { moveDownloadToTop(torrentId) } },
+        onMoveBottom = { model.act { moveDownloadToBottom(torrentId) } },
+        onArchive = { model.act { archive(listOf(torrentId)) } },
+        onRestore = { model.act { restoreArchive(listOf(torrentId)) } },
+        onRemove = { host.removeTargets = setOf(torrentId) },
+        onCopyMagnet = {
+            model.act {
+                copyMagnets(
+                    listOf(torrentId),
+                    privateCopyNotice(model, host, listOf(torrentId), privateMagnetCopied),
+                )
+            }
+        },
+        onCopyShareLink = { shareTorrent(model, share, torrentId, ShareMode.COPY) },
+        onShareLink = { shareTorrent(model, share, torrentId, ShareMode.SEND) },
+        onShowQrCode = { shareTorrent(model, share, torrentId, ShareMode.PANEL) },
+        onShareFiles = { files ->
+            torrent?.let {
+                fileShareRequest(
+                    torrentId,
+                    torrentPresentationName(it),
+                    it.privateTorrent,
+                    files,
+                )
+            }?.let { share(it, ShareMode.PANEL) }
+        },
+        onTransferLimits = { host.onUpdateTorrentSettings(torrentId, it) },
+        onSpeed = { navController.navigate(ProductRoutes.SPEED) },
+        onDht = { navController.navigate(ProductRoutes.DHT) },
+        onLogs = { navController.navigate(ProductRoutes.LOGS) },
+        onSettings = { navController.navigate(ProductRoutes.SETTINGS) },
+        onFileSafetyOverride = { file, allowed ->
+            model.act { setFileSafetyOverride(torrentId, listOf(file.fileIndex), allowed) }
+        },
+        onSetFilePriority = { files, priority ->
+            model.act { setFilePriority(torrentId, files.map { it.fileIndex }, priority) }
+        },
+        onDownloadFile = { files ->
+            model.act { downloadFilesNow(torrentId, files.map { it.fileIndex }) }
+        },
+        onPlayFile = { file -> model.act { playMedia(torrentId, file) } },
+        onOpenFile = { file ->
+            torrent?.displayName?.let { name ->
+                model.act { openCompletedFile(torrent.storageRoot, name, file) }
+            }
+        },
+    )
+}
 
-    // Android confirms clipboard writes itself; a copy for one private torrent
-    // also says the link only works for members of its tracker.
-    fun privateCopyNotice(
-        torrentIds: List<String>,
-        message: String,
-    ): (() -> Unit)? =
-        torrentIds.singleOrNull()
-            ?.let { state.torrents[it] }
-            ?.takeIf(TorrentView::privateTorrent)
-            ?.let { { onMessage(message) } }
-    var removeTargets by remember { mutableStateOf(emptySet<String>()) }
+@Composable
+private fun SpeedRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+) {
+    var speedRange by rememberSaveable { mutableStateOf(SpeedRange.MINUTES2) }
+    PresentationLease(
+        model = model,
+        request = speedRange,
+        present = { service, range -> service.presentGlobal(GlobalPresentation.SPEED, range) },
+        release = { it.presentGlobal(GlobalPresentation.NONE) },
+    )
+    val speed by model.speed.collect()
+    SpeedScreen(
+        speed.speed,
+        speed.currentRates,
+        speedRange,
+        { speedRange = it },
+        navController::popBackStack,
+    )
+}
+
+@Composable
+private fun DhtRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+) {
+    PresentationLease(
+        model = model,
+        request = Unit,
+        present = { service, _ -> service.presentGlobal(GlobalPresentation.DHT) },
+        release = { it.presentGlobal(GlobalPresentation.NONE) },
+    )
+    val dht by model.dht.collect()
+    DhtScreen(dht, navController::popBackStack)
+}
+
+@Composable
+private fun StorageSettingsRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val state by model.settings.collect()
     var removeStorageRoot by remember { mutableStateOf<String?>(null) }
+    SettingsPage(stringResource(R.string.settings_storage), navController::popBackStack) {
+        SettingsSection(stringResource(R.string.settings_section_download_folders))
+        Text(
+            stringResource(R.string.storage_explanation),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        )
+        state.storage?.roots.orEmpty().forEach { root ->
+            StorageRootRow(
+                label = root.label,
+                path = root.displayPath,
+                isDefault = root.rootId == state.storage?.defaultRoot,
+                available = root.availability != StorageRootAvailability.UNAVAILABLE,
+                onRepair = { host.onRepairStorage(root.rootId) },
+                onMakeDefault = { model.act { makeSafRootCurrent(root.rootId) } },
+                onRemove = { removeStorageRoot = root.rootId },
+            )
+        }
+        ListItem(
+            headlineContent = { Text(stringResource(R.string.storage_add_folder)) },
+            leadingContent = { Icon(Icons.Outlined.Add, contentDescription = null) },
+            modifier =
+                Modifier.clickable { host.onSelectStorage() }
+                    .semantics(mergeDescendants = true) { role = Role.Button },
+        )
+        HorizontalDivider()
+        SettingsSection(stringResource(R.string.settings_section_adding))
+        NotificationToggleSetting(
+            title = stringResource(R.string.storage_show_file_selection),
+            detail = stringResource(R.string.storage_show_file_selection_detail),
+            checked = state.storage?.showFileSelection ?: true,
+            onChecked = { model.act { setShowFileSelection(it) } },
+        )
+        state.clientSettings?.configured?.fileSafety?.let { safety ->
+            DownloadSafetySettings(safety) { changed -> model.act { updateFileSafety(changed, safety) } }
+        }
+        if (host.canExportTorrentList || host.canImportTorrentList) {
+            val idle = state.connected && state.torrentListActivity == null
+            SettingsSection(stringResource(R.string.settings_section_torrent_list))
+            if (host.canExportTorrentList) {
+                SettingAction(
+                    title = stringResource(R.string.torrent_list_export),
+                    detail = stringResource(R.string.torrent_list_export_detail),
+                    onClick = { host.onExportTorrentList?.invoke() },
+                    action = stringResource(R.string.action_export),
+                    enabled = idle,
+                )
+            }
+            if (host.canImportTorrentList) {
+                SettingAction(
+                    title = stringResource(R.string.torrent_list_import),
+                    detail =
+                        stringResource(
+                            if (state.storageRootReady) {
+                                R.string.torrent_list_import_detail
+                            } else {
+                                R.string.torrent_list_import_needs_folder
+                            },
+                        ),
+                    onClick = { host.onImportTorrentList?.invoke() },
+                    action = stringResource(R.string.action_import),
+                    enabled = idle && state.storageRootReady,
+                )
+            }
+            state.torrentListActivity?.let {
+                Text(
+                    torrentListActivityText(it),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+        }
+    }
+    removeStorageRoot?.let { rootId ->
+        RemoveStorageRootDialog(
+            rootId = rootId,
+            storage = state.storage,
+            model = model,
+            onDismiss = { removeStorageRoot = null },
+        )
+    }
+}
+
+@Composable
+private fun RemoveStorageRootDialog(
+    rootId: String,
+    storage: StorageSettingsSnapshot?,
+    model: ProductUiModel,
+    onDismiss: () -> Unit,
+) {
     var deleteFolderData by remember { mutableStateOf(false) }
+    val usage by remember(model, rootId) { model.storageRootUsage(rootId) }.collect()
+    val roots = storage?.roots.orEmpty()
+    val label = roots.singleOrNull { it.rootId == rootId }?.label ?: rootId
+    val using = usage.torrents
+    val archived = usage.archived
+    val isCurrent = storage?.defaultRoot == rootId
+    // The engine makes the first other available folder current.
+    val replacement =
+        roots
+            .filter { it.rootId != rootId && it.availability == StorageRootAvailability.AVAILABLE }
+            .minByOrNull { it.rootId }
+            ?.takeIf { isCurrent }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.remove_folder_title, label)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (using > 0) {
+                    Text(pluralStringResource(R.plurals.remove_folder_torrents, using, using))
+                    if (!deleteFolderData) {
+                        Text(stringResource(R.string.remove_folder_torrents_wait))
+                    }
+                    if (archived > 0) {
+                        Text(
+                            pluralStringResource(R.plurals.remove_folder_archived, archived, archived),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                if (isCurrent) {
+                    Text(
+                        if (replacement != null) {
+                            stringResource(R.string.remove_folder_next_current, replacement.label)
+                        } else {
+                            stringResource(R.string.remove_folder_no_current)
+                        },
+                    )
+                }
+                Text(
+                    stringResource(
+                        if (deleteFolderData) {
+                            R.string.remove_folder_delete_scope
+                        } else {
+                            R.string.remove_folder_detail
+                        },
+                    ),
+                )
+                if (using > 0) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .clickable { deleteFolderData = !deleteFolderData }
+                                .semantics(mergeDescendants = true) { role = Role.Checkbox },
+                    ) {
+                        Checkbox(
+                            checked = deleteFolderData,
+                            onCheckedChange = { deleteFolderData = it },
+                        )
+                        Text(stringResource(R.string.remove_folder_delete_files))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    model.act { removeSafRoot(rootId, deleteData = deleteFolderData && using > 0) }
+                    onDismiss()
+                },
+            ) {
+                Text(stringResource(R.string.action_remove))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun SpeedLimitSettingsRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val state by model.settings.collect()
+    SettingsPage(stringResource(R.string.settings_speed_limits), navController::popBackStack) {
+        val settings = state.clientSettings
+        if (settings == null) {
+            Text(stringResource(R.string.settings_loading), modifier = Modifier.padding(16.dp))
+        } else {
+            ConnectionLimitsSettings(
+                settings,
+                onPeerConnections = { value ->
+                    host.onUpdateClientSettings(clientSettingsPatch(peerConnectionLimit = value))
+                },
+                onUploadSlots = { value ->
+                    host.onUpdateClientSettings(clientSettingsPatch(uploadSlots = value))
+                },
+                onActiveDownloads = { value ->
+                    host.onUpdateClientSettings(clientSettingsPatch(activeDownloads = value))
+                },
+                onActiveSeeds = { value ->
+                    host.onUpdateClientSettings(clientSettingsPatch(activeSeeds = value))
+                },
+                onUploadRateLimit = { value ->
+                    host.onUpdateClientSettings(clientSettingsPatch(uploadRateLimit = value))
+                },
+                onDownloadRateLimit = { value ->
+                    host.onUpdateClientSettings(clientSettingsPatch(downloadRateLimit = value))
+                },
+                onSeedStopRatio = { value ->
+                    host.onUpdateClientSettings(clientSettingsPatch(seedStopRatioPercent = value))
+                },
+                onSeedStopTime = { value ->
+                    host.onUpdateClientSettings(clientSettingsPatch(seedStopTimeSeconds = value))
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun NotificationSettingsRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val state by model.settings.collect()
+    val notificationsGranted = host.notificationsGranted
+    SettingsPage(stringResource(R.string.settings_notifications), navController::popBackStack) {
+        val notificationState = state.notifications
+        SettingsSection(stringResource(R.string.settings_section_permission))
+        SettingAction(
+            title =
+                when {
+                    !notificationsGranted -> stringResource(R.string.notifications_disabled)
+                    !notificationState.appNotificationsEnabled -> stringResource(R.string.notifications_blocked)
+                    !notificationState.backgroundChannelEnabled ->
+                        stringResource(R.string.notifications_background_blocked)
+                    else -> stringResource(R.string.notifications_enabled)
+                },
+            detail = stringResource(R.string.notifications_required_for_background),
+            onClick = { host.onOpenNotificationSettings() },
+            action =
+                stringResource(
+                    if (notificationsGranted) R.string.action_manage else R.string.action_enable,
+                ),
+        )
+        SettingsSection(stringResource(R.string.settings_section_alerts))
+        NotificationToggleSetting(
+            title = stringResource(R.string.notifications_download_completed),
+            detail =
+                if (notificationState.completionChannelEnabled) {
+                    stringResource(R.string.notifications_download_completed_detail)
+                } else {
+                    stringResource(R.string.notifications_system_blocked)
+                },
+            checked = notificationState.preferences.downloadComplete,
+            onChecked = {
+                host.onUpdateNotificationPreference(
+                    ProductNotificationPreference.DOWNLOAD_COMPLETE,
+                    it,
+                )
+            },
+        )
+        NotificationToggleSetting(
+            title = stringResource(R.string.notifications_needs_attention),
+            detail =
+                if (notificationState.attentionChannelEnabled) {
+                    stringResource(R.string.notifications_needs_attention_detail)
+                } else {
+                    stringResource(R.string.notifications_system_blocked)
+                },
+            checked = notificationState.preferences.needsAttention,
+            onChecked = {
+                host.onUpdateNotificationPreference(
+                    ProductNotificationPreference.NEEDS_ATTENTION,
+                    it,
+                )
+            },
+        )
+        notificationState.preferenceError?.let {
+            ReadOnlySetting(stringResource(R.string.setting_not_saved), productErrorText(it))
+        }
+    }
+}
+
+@Composable
+private fun NetworkSettingsRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val state by model.settings.collect()
+    SettingsPage(stringResource(R.string.settings_network_privacy), navController::popBackStack) {
+        state.clientSettings?.let { settings ->
+            NetworkSettings(
+                settings,
+                network = state.network,
+                onUnmeteredNetworksOnly = { host.onUnmeteredNetworksOnly(it) },
+                onListener = { enabled ->
+                    host.onUpdateClientSettings(
+                        clientSettingsPatch(
+                            listener =
+                                if (enabled) {
+                                    org.rstorrent.session.uniffi.ListenerPolicy.AutomaticLocalNetwork
+                                } else {
+                                    org.rstorrent.session.uniffi.ListenerPolicy.Disabled
+                                },
+                        ),
+                    )
+                },
+                onPortMapping = { enabled ->
+                    host.onUpdateClientSettings(
+                        clientSettingsPatch(
+                            portMapping =
+                                if (enabled) {
+                                    org.rstorrent.session.uniffi.PortMappingPolicy.UPNP
+                                } else {
+                                    org.rstorrent.session.uniffi.PortMappingPolicy.DISABLED
+                                },
+                        ),
+                    )
+                },
+                onIpv6 = { enabled ->
+                    host.onUpdateClientSettings(clientSettingsPatch(ipv6Enabled = enabled))
+                },
+                onDht = { enabled ->
+                    host.onUpdateClientSettings(clientSettingsPatch(dhtEnabled = enabled))
+                },
+                onPeerExchange = { enabled ->
+                    host.onUpdateClientSettings(clientSettingsPatch(peerExchangeEnabled = enabled))
+                },
+                onEncryption = { policy ->
+                    host.onUpdateClientSettings(clientSettingsPatch(encryption = policy))
+                },
+            )
+        } ?: Text(stringResource(R.string.settings_loading), modifier = Modifier.padding(16.dp))
+        ShareLinkSettings(
+            choice = state.sharePeerHintChoice,
+            saveFailed = state.error == org.rstorrent.bootstrap.ProductError.Code.SHARE_SETTING_SAVE_FAILED,
+            onChoice = { model.act { setSharePeerHintChoice(it) } },
+        )
+    }
+}
+
+@Composable
+private fun PowerSettingsRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val state by model.settings.collect()
     var confirmKeepSeeding by remember { mutableStateOf(false) }
+    val lifecycleControlsEnabled = state.connected || host.lifecycleControlsProvided
+    val backgroundDownloadsDescription =
+        stringResource(R.string.a11y_continue_background_downloads)
+    val keepSeedingDescription = stringResource(R.string.a11y_keep_seeding_background)
+    SettingsPage(stringResource(R.string.settings_power_management), navController::popBackStack) {
+        val lifecycle = state.lifecycle
+        SettingsSection(stringResource(R.string.settings_section_background))
+        ListItem(
+            headlineContent = { Text(stringResource(R.string.power_continue_background)) },
+            supportingContent = {
+                Text(
+                    if (lifecycle.backgroundDownloadsEnabled && !lifecycle.effectiveBackgroundDownloads) {
+                        stringResource(R.string.power_continue_blocked)
+                    } else {
+                        stringResource(R.string.power_continue_detail)
+                    },
+                )
+            },
+            trailingContent = {
+                Switch(
+                    checked = lifecycle.backgroundDownloadsEnabled,
+                    onCheckedChange = { host.onBackgroundDownloads(it) },
+                    enabled = lifecycleControlsEnabled,
+                    modifier =
+                        Modifier.semantics {
+                            contentDescription = backgroundDownloadsDescription
+                        },
+                )
+            },
+        )
+        HorizontalDivider()
+        ListItem(
+            headlineContent = { Text(stringResource(R.string.power_keep_seeding_background)) },
+            supportingContent = {
+                Text(
+                    if (lifecycle.backgroundDownloadsEnabled) {
+                        stringResource(R.string.power_keep_seeding_detail_enabled)
+                    } else {
+                        stringResource(R.string.error_background_downloads_required)
+                    },
+                )
+            },
+            trailingContent = {
+                Switch(
+                    checked = lifecycle.keepSeedingEnabled,
+                    onCheckedChange = { enabled ->
+                        if (enabled) confirmKeepSeeding = true
+                        else host.onKeepSeedingInBackground(false)
+                    },
+                    enabled =
+                        lifecycleControlsEnabled &&
+                            lifecycle.backgroundDownloadsEnabled,
+                    modifier =
+                        Modifier.semantics {
+                            contentDescription = keepSeedingDescription
+                        },
+                )
+            },
+        )
+        HorizontalDivider()
+        ListItem(
+            headlineContent = {
+                Text(stringResource(R.string.power_prevent_sleep))
+            },
+            supportingContent = {
+                Text(
+                    stringResource(R.string.power_prevent_sleep_detail),
+                )
+            },
+            trailingContent = {
+                Switch(
+                    checked = state.preventSleepDuringActiveDownloads,
+                    onCheckedChange = { model.act { setPreventSleepDuringActiveDownloads(it) } },
+                    enabled = state.connected,
+                )
+            },
+        )
+        HorizontalDivider()
+        lifecycle.preferenceError?.let {
+            ReadOnlySetting(stringResource(R.string.setting_not_saved), productErrorText(it))
+        }
+        Text(
+            stringResource(R.string.power_background_limits_detail),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(16.dp),
+        )
+    }
+    if (confirmKeepSeeding) {
+        AlertDialog(
+            onDismissRequest = { confirmKeepSeeding = false },
+            title = { Text(stringResource(R.string.power_keep_seeding_title)) },
+            text = {
+                Text(
+                    stringResource(R.string.power_keep_seeding_detail),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmKeepSeeding = false
+                        host.onKeepSeedingInBackground(true)
+                    },
+                ) {
+                    Text(stringResource(R.string.action_keep_seeding))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmKeepSeeding = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun LanguageSettingsRoute(navController: NavHostController) {
+    val context = LocalContext.current
+    val systemLanguage = stringResource(R.string.settings_language_system)
+    var language by remember { mutableStateOf(ProductAppLanguage.selected(context)) }
+    SettingsPage(stringResource(R.string.settings_language), navController::popBackStack) {
+        ChoiceSetting(
+            title = stringResource(R.string.settings_language),
+            selected = language,
+            values = ProductAppLanguage.available(context),
+            label = { tag ->
+                if (tag.isEmpty()) systemLanguage else {
+                    val locale = Locale.forLanguageTag(tag)
+                    locale.getDisplayName(locale)
+                }
+            },
+            onSelected = { tag ->
+                if (ProductAppLanguage.set(context, tag)) language = tag
+                else android.widget.Toast.makeText(context, R.string.setting_not_saved, android.widget.Toast.LENGTH_LONG).show()
+            },
+        )
+    }
+}
+
+@Composable
+private fun AdvancedSettingsRoute(
+    navController: NavHostController,
+    model: ProductUiModel,
+    host: ProductAppHost,
+) {
+    val state by model.settings.collect()
+    val connected = state.connected
+    val dataManagementEnabled = connected || host.dataManagementProvided
     var confirmResetEngine by remember { mutableStateOf(false) }
     var confirmClearAllData by remember { mutableStateOf(false) }
     var deleteDownloadedFiles by remember { mutableStateOf(false) }
@@ -903,775 +1877,107 @@ private fun ProductNavHost(
     var feedbackError by remember { mutableStateOf<String?>(null) }
     val productPrivacyScope = rememberCoroutineScope()
     val feedbackPreviewFailedMessage = stringResource(R.string.feedback_preview_failed)
-    val torrentMissingMessage = stringResource(R.string.notification_torrent_missing)
-    val folderMissingMessage = stringResource(R.string.notification_folder_missing)
-    val backgroundDownloadsDescription =
-        stringResource(R.string.a11y_continue_background_downloads)
-    val keepSeedingDescription = stringResource(R.string.a11y_keep_seeding_background)
-    LaunchedEffect(
-        notificationNavigation?.sequence,
-        state.ready,
-        torrentMissingMessage,
-        folderMissingMessage,
-    ) {
-        val target = notificationNavigation ?: return@LaunchedEffect
-        if (!state.ready) return@LaunchedEffect
-        when (target) {
-            is ProductNotificationNavigation.Torrent -> {
-                if (target.torrentId in state.torrents) {
-                    navController.navigate(ProductRoutes.detail(target.torrentId)) {
-                        launchSingleTop = true
-                    }
-                } else {
-                    navController.showPrimary(PrimaryDestination.TORRENTS, restoreState = false)
-                    onNotificationNavigationFallback(torrentMissingMessage)
-                }
-            }
-            is ProductNotificationNavigation.StorageRepair -> {
-                navController.navigate(ProductRoutes.SETTINGS_STORAGE) { launchSingleTop = true }
-                if (
-                    target.rootId != null &&
-                    state.storage?.roots?.none { it.rootId == target.rootId } == true
-                ) {
-                    onNotificationNavigationFallback(folderMissingMessage)
-                }
-            }
-        }
-        onNotificationNavigationConsumed(target.sequence)
-    }
-    LaunchedEffect(state.externalIntake?.intakeId) {
-        if (state.externalIntake != null) {
-            navController.showPrimary(PrimaryDestination.TORRENTS, restoreState = false)
-        }
-    }
-    val addMagnet: (String, Boolean) -> Unit = { text, chooseFiles ->
-        val magnets = splitMagnetLinks(text)
-        if (magnets.size <= 1) {
-            service?.addMagnet(
-                text,
-                startContent = true,
-                awaitFileSelection = chooseFiles,
-                downloadAll = !chooseFiles,
-            )
-        } else {
-            service?.addMagnets(
-                magnets,
-                startContent = true,
-                awaitFileSelection = chooseFiles,
-                downloadAll = !chooseFiles,
-                summarize = true,
+    suspend fun previewFeedback(include: Boolean): ProductFeedbackPreview? =
+        host.onPreviewFeedback?.invoke(include)
+            ?: model.service.value?.productFeedbackPreview(include)
+    SettingsPage(stringResource(R.string.settings_advanced), navController::popBackStack) {
+        SettingsSection(stringResource(R.string.settings_section_appearance))
+        ChoiceSetting(
+            title = stringResource(R.string.settings_theme),
+            selected = host.themeMode,
+            values = ProductThemeMode.entries,
+            label = { productThemeModeLabel(it) },
+            onSelected = { host.onThemeMode(it) },
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            NotificationToggleSetting(
+                title = stringResource(R.string.theme_use_system_colors),
+                detail = null,
+                checked = host.dynamicColor,
+                onChecked = { host.onDynamicColor(it) },
             )
         }
-    }
-    val browseTorrent = { onBrowseTorrent(state.storage?.showFileSelection ?: true) }
-    val addTestTorrents: ((List<TestTorrent>) -> Unit)? =
-        if (BuildConfig.DEBUG) {
-            { torrents ->
-                // Follow the file selection setting like any other add.
-                val chooseFiles = state.storage?.showFileSelection ?: true
-                service?.addMagnets(
-                    torrents.map { it.magnet },
-                    awaitFileSelection = chooseFiles,
-                    downloadAll = !chooseFiles,
-                )
-            }
-        } else {
-            null
-        }
-    NavHost(navController = navController, startDestination = ProductRoutes.TORRENTS) {
-        composable(ProductRoutes.MEDIA_LIBRARY) {
-            val currentService by rememberUpdatedState(service)
-            DisposableEffect(Unit) { onDispose { currentService?.presentLibrary(null) } }
-            var addOpen by rememberSaveable { mutableStateOf(false) }
-            MediaLibraryScreen(
-                state = state,
-                presentationOwner = service,
-                onPresent = { service?.presentLibrary(it) },
-                onOpenTorrent = { navController.navigate(ProductRoutes.detail(it)) },
-                onShowInTorrent = {
-                    navController.navigate(ProductRoutes.detail(it.torrentId, it.fileIndex))
-                },
-                onPlay = { service?.playLibraryMedia(it) },
-                onOpenWith = { service?.openLibraryMedia(it) },
-                onOpenFolder = { service?.openLibraryFolder(it) },
-                onAdd = { addOpen = true },
-                onPause = { service?.pause(it) },
-                onResume = { service?.resume(it) },
-                onSelectStorage = onSelectStorage,
-                onAddTestTorrents = addTestTorrents,
-                onSpeed = { navController.navigate(ProductRoutes.SPEED) },
-                onDht = { navController.navigate(ProductRoutes.DHT) },
-                onLogs = { navController.navigate(ProductRoutes.LOGS) },
-                onSettings = { navController.navigate(ProductRoutes.SETTINGS) },
-                onShutdown = onShutdown,
-            )
-            if (addOpen) {
-                AddTorrentDialog(
-                    enabled = state.ready,
-                    onDismiss = { addOpen = false },
-                    onAddMagnet = { magnet, chooseFiles ->
-                        addMagnet(magnet, chooseFiles)
-                        addOpen = false
-                    },
-                    onBrowse = {
-                        addOpen = false
-                        browseTorrent()
-                    },
-                )
-            }
-        }
-        composable(ProductRoutes.TORRENTS) {
-            TorrentsScreen(
-                state = state,
-                notificationsGranted =
-                    notificationsGranted &&
-                        state.notifications.appNotificationsEnabled &&
-                        state.notifications.backgroundChannelEnabled,
-                onEnableBackgroundDownloads = { onBackgroundDownloads(true) },
-                backgroundControlsEnabled = lifecycleControlsEnabled,
-                onSelectStorage = onSelectStorage,
-                onRepairStorage = onRepairStorage,
-                onOpenTorrent = { navController.navigate(ProductRoutes.detail(it)) },
-                onAddMagnet = addMagnet,
-                onBrowseTorrent = browseTorrent,
-                onAddTestTorrents = addTestTorrents,
-                onPause = { service?.pause(it) },
-                onResume = { service?.resume(it) },
-                onMoveTop = { service?.moveDownloadsToTop(it) },
-                onMoveBottom = { service?.moveDownloadsToBottom(it) },
-                onForceRecheck = { service?.forceRecheck(it) },
-                onCopyMagnets = { ids ->
-                    service?.copyMagnets(ids, privateCopyNotice(ids, privateMagnetCopied))
-                },
-                onCopyShareLink = { shareTorrent(it, ShareMode.COPY) },
-                onShareLink = { shareTorrent(it, ShareMode.SEND) },
-                onShowQrCode = { shareTorrent(it, ShareMode.PANEL) },
-                onArchive = { ids ->
-                    // Archiving pauses; undo resumes the torrents that were running.
-                    val wasRunning = ids.filter { state.torrents[it]?.runningBeforeArchive() == true }
-                    service?.archive(ids)
-                    onUndoableAction(
-                        resources.getQuantityString(R.plurals.library_archived_count, ids.size, ids.size),
-                        undoLabel,
-                    ) { service?.restoreArchive(ids, resume = wasRunning) }
-                },
-                onRestore = { ids ->
-                    service?.restoreArchive(ids)
-                    onUndoableAction(
-                        resources.getQuantityString(R.plurals.library_restored_count, ids.size, ids.size),
-                        undoLabel,
-                    ) { service?.archive(ids) }
-                },
-                onRemove = { removeTargets = it },
-                onSpeed = { navController.navigate(ProductRoutes.SPEED) },
-                onDht = { navController.navigate(ProductRoutes.DHT) },
-                onLogs = { navController.navigate(ProductRoutes.LOGS) },
-                onSettings = { navController.navigate(ProductRoutes.SETTINGS) },
-                onShutdown = onShutdown,
-                onSelectionModeChange = onTorrentSelectionMode,
+        if (host.canConnectChromeExtension) {
+            SettingsSection(stringResource(R.string.settings_section_chrome))
+            SettingAction(
+                title = stringResource(R.string.chrome_extension_setup_action),
+                detail = stringResource(R.string.chrome_extension_setup_settings_detail),
+                onClick = { host.onConnectChromeExtension?.invoke() },
+                action = stringResource(R.string.action_open),
+                enabled = connected,
             )
         }
-        composable(
-            ProductRoutes.DETAIL,
-            arguments =
-                listOf(
-                    navArgument("file") {
-                        type = NavType.StringType
-                        nullable = true
-                        defaultValue = null
-                    },
-                ),
-        ) { entry ->
-            val torrentId = requireNotNull(entry.arguments?.getString("torrentId"))
-            val focusFile = entry.arguments?.getString("file")?.toUIntOrNull()
-            val torrent = state.presentedTorrent(state.torrents[torrentId])
-            // The service is replaced when the activity returns after a
-            // lifecycle stop; select on each owner and clear on the current one.
-            val currentService by rememberUpdatedState(service)
-            LaunchedEffect(torrentId, service) { service?.selectTorrent(torrentId) }
-            DisposableEffect(torrentId) {
-                onDispose { currentService?.clearTorrentPresentation(torrentId) }
-            }
-            // Leave once the loaded library no longer has this torrent, however
-            // it was removed. Skip while not loaded so a reconnect stays here.
-            val gone = state.ready && torrentId !in state.torrents
-            LaunchedEffect(gone) {
-                if (gone) navController.popBackStack(ProductRoutes.DETAIL, inclusive = true)
-            }
-            TorrentDetailScreen(
-                presentationOwner = service,
-                focusFile = focusFile,
-                torrent = torrent,
-                state = state,
-                onBack = navController::popBackStack,
-                onPause = { service?.pause(torrentId) },
-                onResume = { service?.resume(torrentId) },
-                onForceRecheck = { service?.forceRecheck(torrentId) },
-                onMoveTop = { service?.moveDownloadToTop(torrentId) },
-                onMoveBottom = { service?.moveDownloadToBottom(torrentId) },
-                onArchive = { service?.archive(listOf(torrentId)) },
-                onRestore = { service?.restoreArchive(listOf(torrentId)) },
-                onRemove = { removeTargets = setOf(torrentId) },
-                onCopyMagnet = {
-                    service?.copyMagnets(
-                        listOf(torrentId),
-                        privateCopyNotice(listOf(torrentId), privateMagnetCopied),
+        SettingsSection(stringResource(R.string.settings_section_privacy))
+        state.productSummary?.let { summary ->
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.product_statistics_include)) },
+                supportingContent = { Text(stringResource(R.string.product_statistics_preference_detail)) },
+                trailingContent = {
+                    Switch(
+                        checked = summary.statisticsEnabled,
+                        onCheckedChange = { model.act { setProductStatisticsEnabled(it) } },
+                        enabled = connected,
                     )
-                },
-                onCopyShareLink = { shareTorrent(torrentId, ShareMode.COPY) },
-                onShareLink = { shareTorrent(torrentId, ShareMode.SEND) },
-                onShowQrCode = { shareTorrent(torrentId, ShareMode.PANEL) },
-                onShareFiles = { files ->
-                    torrent?.let {
-                        fileShareRequest(
-                            torrentId,
-                            torrentPresentationName(it),
-                            it.privateTorrent,
-                            files,
-                        )
-                    }?.let { share(it, ShareMode.PANEL) }
-                },
-                onTransferLimits = { onUpdateTorrentSettings(torrentId, it) },
-                onSpeed = { navController.navigate(ProductRoutes.SPEED) },
-                onDht = { navController.navigate(ProductRoutes.DHT) },
-                onLogs = { navController.navigate(ProductRoutes.LOGS) },
-                onSettings = { navController.navigate(ProductRoutes.SETTINGS) },
-                onPresent = { service?.presentTorrent(torrentId, it) },
-                onFileSafetyOverride = { file, allowed -> service?.setFileSafetyOverride(torrentId, listOf(file.fileIndex), allowed) },
-                onSetFilePriority = { files, priority ->
-                    service?.setFilePriority(torrentId, files.map { it.fileIndex }, priority)
-                },
-                onDownloadFile = { files ->
-                    service?.downloadFilesNow(torrentId, files.map { it.fileIndex })
-                },
-                onPlayFile = { file -> service?.playMedia(torrentId, file) },
-                onOpenFile = { file ->
-                    torrent?.displayName?.let {
-                        service?.openCompletedFile(torrent.storageRoot, it, file)
-                    }
-                },
-                onFilePage = {
-                    service?.presentCatalogPage(torrentId, TorrentPresentation.FILES, it)
-                },
-                onTrackerPage = {
-                    service?.presentCatalogPage(torrentId, TorrentPresentation.TRACKERS, it)
                 },
             )
-        }
-        composable(ProductRoutes.SPEED) {
-            var speedRange by rememberSaveable { mutableStateOf(SpeedRange.MINUTES2) }
-            DisposableEffect(service, speedRange) {
-                service?.presentGlobal(GlobalPresentation.SPEED, speedRange)
-                onDispose { service?.presentGlobal(GlobalPresentation.NONE) }
-            }
-            SpeedScreen(
-                state.speed,
-                state.currentRates,
-                speedRange,
-                { speedRange = it },
-                navController::popBackStack,
+            HorizontalDivider()
+            SettingAction(
+                title = stringResource(R.string.product_statistics_reset),
+                detail = null,
+                onClick = { confirmResetStatistics = true },
+                action = stringResource(R.string.action_reset),
+                enabled = connected,
             )
         }
-        composable(ProductRoutes.DHT) {
-            DisposableEffect(service) {
-                service?.presentGlobal(GlobalPresentation.DHT)
-                onDispose { service?.presentGlobal(GlobalPresentation.NONE) }
+        SettingAction(
+            title = stringResource(R.string.action_privacy_policy),
+            detail = null,
+            onClick = { host.onOpenPrivacy() },
+            action = stringResource(R.string.action_open),
+        )
+        SettingsSection(stringResource(R.string.settings_section_support))
+        FeedbackSetting {
+            val include = state.productSummary?.statisticsEnabled == true
+            feedbackIncludeStatistics = include
+            feedbackBusy = true
+            feedbackError = null
+            productPrivacyScope.launch {
+                runCatching { previewFeedback(include) }
+                    .onSuccess { feedbackPreview = it }
+                    .onFailure { feedbackError = it.message ?: feedbackPreviewFailedMessage }
+                feedbackBusy = false
             }
-            DhtScreen(state.dht, navController::popBackStack)
         }
-        composable(ProductRoutes.LOGS) {
-            LogsShell(
-                events = state.diagnostics,
-                sourceEvicted = state.diagnosticSourceEvicted,
-                localEvicted = state.diagnosticLocalEvicted,
-                resets = state.diagnosticResets,
-                selectedTorrent = state.selectedTorrent,
-                service = service,
-                onBack = navController::popBackStack,
+        if (feedbackBusy) {
+            ReadOnlySetting(
+                stringResource(R.string.feedback_preview_title),
+                stringResource(R.string.feedback_preview_loading),
             )
         }
-        composable(ProductRoutes.SETTINGS) {
-            SettingsHub(navController)
+        feedbackError?.let {
+            ReadOnlySetting(
+                stringResource(R.string.feedback_preview_failed),
+                it,
+            )
         }
-        composable(ProductRoutes.SETTINGS_STORAGE) {
-            SettingsPage(stringResource(R.string.settings_storage), navController::popBackStack) {
-                SettingsSection(stringResource(R.string.settings_section_download_folders))
-                Text(
-                    stringResource(R.string.storage_explanation),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-                state.storage?.roots.orEmpty().forEach { root ->
-                    StorageRootRow(
-                        label = root.label,
-                        path = root.displayPath,
-                        isDefault = root.rootId == state.storage?.defaultRoot,
-                        available = root.availability != StorageRootAvailability.UNAVAILABLE,
-                        onRepair = { onRepairStorage(root.rootId) },
-                        onMakeDefault = { service?.makeSafRootCurrent(root.rootId) },
-                        onRemove = { removeStorageRoot = root.rootId },
-                    )
-                }
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.storage_add_folder)) },
-                    leadingContent = { Icon(Icons.Outlined.Add, contentDescription = null) },
-                    modifier =
-                        Modifier.clickable(onClick = onSelectStorage)
-                            .semantics(mergeDescendants = true) { role = Role.Button },
-                )
-                HorizontalDivider()
-                SettingsSection(stringResource(R.string.settings_section_adding))
-                NotificationToggleSetting(
-                    title = stringResource(R.string.storage_show_file_selection),
-                    detail = stringResource(R.string.storage_show_file_selection_detail),
-                    checked = state.storage?.showFileSelection ?: true,
-                    onChecked = { service?.setShowFileSelection(it) },
-                )
-                state.clientSettings?.configured?.fileSafety?.let { safety ->
-                    DownloadSafetySettings(safety) { changed -> service?.updateFileSafety(changed, safety) }
-                }
-                if (onExportTorrentList != null || onImportTorrentList != null) {
-                    val idle = service != null && state.torrentListActivity == null
-                    SettingsSection(stringResource(R.string.settings_section_torrent_list))
-                    onExportTorrentList?.let { exportList ->
-                        SettingAction(
-                            title = stringResource(R.string.torrent_list_export),
-                            detail = stringResource(R.string.torrent_list_export_detail),
-                            onClick = exportList,
-                            action = stringResource(R.string.action_export),
-                            enabled = idle,
-                        )
-                    }
-                    onImportTorrentList?.let { importList ->
-                        SettingAction(
-                            title = stringResource(R.string.torrent_list_import),
-                            detail =
-                                stringResource(
-                                    if (state.storageRootReady) {
-                                        R.string.torrent_list_import_detail
-                                    } else {
-                                        R.string.torrent_list_import_needs_folder
-                                    },
-                                ),
-                            onClick = importList,
-                            action = stringResource(R.string.action_import),
-                            enabled = idle && state.storageRootReady,
-                        )
-                    }
-                    state.torrentListActivity?.let {
-                        Text(
-                            torrentListActivityText(it),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        )
-                    }
-                }
-            }
-        }
-        composable(ProductRoutes.SETTINGS_SPEED) {
-            SettingsPage(stringResource(R.string.settings_speed_limits), navController::popBackStack) {
-                val settings = state.presentedClientSettings()
-                if (settings == null) {
-                    Text(stringResource(R.string.settings_loading), modifier = Modifier.padding(16.dp))
-                } else {
-                    ConnectionLimitsSettings(
-                        settings,
-                        onPeerConnections = { value ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(peerConnectionLimit = value),
-                            )
-                        },
-                        onUploadSlots = { value ->
-                            onUpdateClientSettings(clientSettingsPatch(uploadSlots = value))
-                        },
-                        onActiveDownloads = { value ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(activeDownloads = value),
-                            )
-                        },
-                        onActiveSeeds = { value ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(activeSeeds = value),
-                            )
-                        },
-                        onUploadRateLimit = { value ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(uploadRateLimit = value),
-                            )
-                        },
-                        onDownloadRateLimit = { value ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(downloadRateLimit = value),
-                            )
-                        },
-                        onSeedStopRatio = { value ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(seedStopRatioPercent = value),
-                            )
-                        },
-                        onSeedStopTime = { value ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(seedStopTimeSeconds = value),
-                            )
-                        },
-                    )
-                }
-            }
-        }
-        composable(ProductRoutes.SETTINGS_NOTIFICATIONS) {
-            SettingsPage(stringResource(R.string.settings_notifications), navController::popBackStack) {
-                val notificationState = state.notifications
-                SettingsSection(stringResource(R.string.settings_section_permission))
-                SettingAction(
-                    title =
-                        when {
-                            !notificationsGranted -> stringResource(R.string.notifications_disabled)
-                            !notificationState.appNotificationsEnabled -> stringResource(R.string.notifications_blocked)
-                            !notificationState.backgroundChannelEnabled ->
-                                stringResource(R.string.notifications_background_blocked)
-                            else -> stringResource(R.string.notifications_enabled)
-                        },
-                    detail = stringResource(R.string.notifications_required_for_background),
-                    onClick = onOpenNotificationSettings,
-                    action =
-                        stringResource(
-                            if (notificationsGranted) R.string.action_manage else R.string.action_enable,
-                        ),
-                )
-                SettingsSection(stringResource(R.string.settings_section_alerts))
-                NotificationToggleSetting(
-                    title = stringResource(R.string.notifications_download_completed),
-                    detail =
-                        if (notificationState.completionChannelEnabled) {
-                            stringResource(R.string.notifications_download_completed_detail)
-                        } else {
-                            stringResource(R.string.notifications_system_blocked)
-                        },
-                    checked = notificationState.preferences.downloadComplete,
-                    onChecked = {
-                        onUpdateNotificationPreference(
-                            ProductNotificationPreference.DOWNLOAD_COMPLETE,
-                            it,
-                        )
-                    },
-                )
-                NotificationToggleSetting(
-                    title = stringResource(R.string.notifications_needs_attention),
-                    detail =
-                        if (notificationState.attentionChannelEnabled) {
-                            stringResource(R.string.notifications_needs_attention_detail)
-                        } else {
-                            stringResource(R.string.notifications_system_blocked)
-                        },
-                    checked = notificationState.preferences.needsAttention,
-                    onChecked = {
-                        onUpdateNotificationPreference(
-                            ProductNotificationPreference.NEEDS_ATTENTION,
-                            it,
-                        )
-                    },
-                )
-                notificationState.preferenceError?.let {
-                    ReadOnlySetting(stringResource(R.string.setting_not_saved), productErrorText(it))
-                }
-            }
-        }
-        composable(ProductRoutes.SETTINGS_NETWORK) {
-            SettingsPage(stringResource(R.string.settings_network_privacy), navController::popBackStack) {
-                state.presentedClientSettings()?.let { settings ->
-                    NetworkSettings(
-                        settings,
-                        network = state.network,
-                        onUnmeteredNetworksOnly = onUnmeteredNetworksOnly,
-                        onListener = { enabled ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(
-                                    listener =
-                                        if (enabled) {
-                                            org.rstorrent.session.uniffi.ListenerPolicy.AutomaticLocalNetwork
-                                        } else {
-                                            org.rstorrent.session.uniffi.ListenerPolicy.Disabled
-                                        },
-                                ),
-                            )
-                        },
-                        onPortMapping = { enabled ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(
-                                    portMapping =
-                                        if (enabled) {
-                                            org.rstorrent.session.uniffi.PortMappingPolicy.UPNP
-                                        } else {
-                                            org.rstorrent.session.uniffi.PortMappingPolicy.DISABLED
-                                        },
-                                ),
-                            )
-                        },
-                        onIpv6 = { enabled ->
-                            onUpdateClientSettings(clientSettingsPatch(ipv6Enabled = enabled))
-                        },
-                        onDht = { enabled ->
-                            onUpdateClientSettings(clientSettingsPatch(dhtEnabled = enabled))
-                        },
-                        onPeerExchange = { enabled ->
-                            onUpdateClientSettings(
-                                clientSettingsPatch(peerExchangeEnabled = enabled),
-                            )
-                        },
-                        onEncryption = { policy ->
-                            onUpdateClientSettings(clientSettingsPatch(encryption = policy))
-                        },
-                    )
-                } ?: Text(stringResource(R.string.settings_loading), modifier = Modifier.padding(16.dp))
-                ShareLinkSettings(
-                    choice = state.sharePeerHintChoice,
-                    saveFailed = state.error == org.rstorrent.bootstrap.ProductError.Code.SHARE_SETTING_SAVE_FAILED,
-                    onChoice = { service?.setSharePeerHintChoice(it) },
-                )
-            }
-        }
-        composable(ProductRoutes.SETTINGS_POWER) {
-            SettingsPage(stringResource(R.string.settings_power_management), navController::popBackStack) {
-                val lifecycle = state.lifecycle
-                SettingsSection(stringResource(R.string.settings_section_background))
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.power_continue_background)) },
-                    supportingContent = {
-                        Text(
-                            if (lifecycle.backgroundDownloadsEnabled && !lifecycle.effectiveBackgroundDownloads) {
-                                stringResource(R.string.power_continue_blocked)
-                            } else {
-                                stringResource(R.string.power_continue_detail)
-                            },
-                        )
-                    },
-                    trailingContent = {
-                        Switch(
-                            checked = lifecycle.backgroundDownloadsEnabled,
-                            onCheckedChange = onBackgroundDownloads,
-                            enabled = lifecycleControlsEnabled,
-                            modifier =
-                                Modifier.semantics {
-                                    contentDescription = backgroundDownloadsDescription
-                                },
-                        )
-                    },
-                )
-                HorizontalDivider()
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.power_keep_seeding_background)) },
-                    supportingContent = {
-                        Text(
-                            if (lifecycle.backgroundDownloadsEnabled) {
-                                stringResource(R.string.power_keep_seeding_detail_enabled)
-                            } else {
-                                stringResource(R.string.error_background_downloads_required)
-                            },
-                        )
-                    },
-                    trailingContent = {
-                        Switch(
-                            checked = lifecycle.keepSeedingEnabled,
-                            onCheckedChange = { enabled ->
-                                if (enabled) confirmKeepSeeding = true
-                                else onKeepSeedingInBackground(false)
-                            },
-                            enabled =
-                                lifecycleControlsEnabled &&
-                                    lifecycle.backgroundDownloadsEnabled,
-                            modifier =
-                                Modifier.semantics {
-                                    contentDescription = keepSeedingDescription
-                                },
-                        )
-                    },
-                )
-                HorizontalDivider()
-                ListItem(
-                    headlineContent = {
-                        Text(stringResource(R.string.power_prevent_sleep))
-                    },
-                    supportingContent = {
-                        Text(
-                            stringResource(R.string.power_prevent_sleep_detail),
-                        )
-                    },
-                    trailingContent = {
-                        Switch(
-                            checked = state.preventSleepDuringActiveDownloads,
-                            onCheckedChange = {
-                                service?.setPreventSleepDuringActiveDownloads(it)
-                            },
-                            enabled = service != null,
-                        )
-                    },
-                )
-                HorizontalDivider()
-                lifecycle.preferenceError?.let {
-                    ReadOnlySetting(stringResource(R.string.setting_not_saved), productErrorText(it))
-                }
-                Text(
-                    stringResource(R.string.power_background_limits_detail),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(16.dp),
-                )
-            }
-            if (confirmKeepSeeding) {
-                AlertDialog(
-                    onDismissRequest = { confirmKeepSeeding = false },
-                    title = { Text(stringResource(R.string.power_keep_seeding_title)) },
-                    text = {
-                        Text(
-                            stringResource(R.string.power_keep_seeding_detail),
-                        )
-                    },
-                    confirmButton = {
-                        TextButton(
-                            onClick = {
-                                confirmKeepSeeding = false
-                                onKeepSeedingInBackground(true)
-                            },
-                        ) {
-                            Text(stringResource(R.string.action_keep_seeding))
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { confirmKeepSeeding = false }) {
-                            Text(stringResource(R.string.action_cancel))
-                        }
-                    },
-                )
-            }
-        }
-        composable(ProductRoutes.SETTINGS_LANGUAGE) {
-            val context = LocalContext.current
-            val systemLanguage = stringResource(R.string.settings_language_system)
-            var language by remember { mutableStateOf(ProductAppLanguage.selected(context)) }
-            SettingsPage(stringResource(R.string.settings_language), navController::popBackStack) {
-                ChoiceSetting(
-                    title = stringResource(R.string.settings_language),
-                    selected = language,
-                    values = ProductAppLanguage.available(context),
-                    label = { tag ->
-                        if (tag.isEmpty()) systemLanguage else {
-                            val locale = Locale.forLanguageTag(tag)
-                            locale.getDisplayName(locale)
-                        }
-                    },
-                    onSelected = { tag ->
-                        if (ProductAppLanguage.set(context, tag)) language = tag
-                        else android.widget.Toast.makeText(context, R.string.setting_not_saved, android.widget.Toast.LENGTH_LONG).show()
-                    },
-                )
-            }
-        }
-        composable(ProductRoutes.SETTINGS_ADVANCED) {
-            SettingsPage(stringResource(R.string.settings_advanced), navController::popBackStack) {
-                SettingsSection(stringResource(R.string.settings_section_appearance))
-                ChoiceSetting(
-                    title = stringResource(R.string.settings_theme),
-                    selected = themeMode,
-                    values = ProductThemeMode.entries,
-                    label = { productThemeModeLabel(it) },
-                    onSelected = onThemeMode,
-                )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    NotificationToggleSetting(
-                        title = stringResource(R.string.theme_use_system_colors),
-                        detail = null,
-                        checked = dynamicColor,
-                        onChecked = onDynamicColor,
-                    )
-                }
-                onConnectChromeExtension?.let { connect ->
-                    SettingsSection(stringResource(R.string.settings_section_chrome))
-                    SettingAction(
-                        title = stringResource(R.string.chrome_extension_setup_action),
-                        detail = stringResource(R.string.chrome_extension_setup_settings_detail),
-                        onClick = connect,
-                        action = stringResource(R.string.action_open),
-                        enabled = service != null,
-                    )
-                }
-                SettingsSection(stringResource(R.string.settings_section_privacy))
-                state.productSummary?.let { summary ->
-                    ListItem(
-                        headlineContent = { Text(stringResource(R.string.product_statistics_include)) },
-                        supportingContent = { Text(stringResource(R.string.product_statistics_preference_detail)) },
-                        trailingContent = {
-                            Switch(
-                                checked = summary.statisticsEnabled,
-                                onCheckedChange = { service?.setProductStatisticsEnabled(it) },
-                                enabled = service != null,
-                            )
-                        },
-                    )
-                    HorizontalDivider()
-                    SettingAction(
-                        title = stringResource(R.string.product_statistics_reset),
-                        detail = null,
-                        onClick = { confirmResetStatistics = true },
-                        action = stringResource(R.string.action_reset),
-                        enabled = service != null,
-                    )
-                }
-                SettingAction(
-                    title = stringResource(R.string.action_privacy_policy),
-                    detail = null,
-                    onClick = onOpenPrivacy,
-                    action = stringResource(R.string.action_open),
-                )
-                SettingsSection(stringResource(R.string.settings_section_support))
-                FeedbackSetting {
-                    val include = state.productSummary?.statisticsEnabled == true
-                    feedbackIncludeStatistics = include
-                    feedbackBusy = true
-                    feedbackError = null
-                    productPrivacyScope.launch {
-                        runCatching {
-                            onPreviewFeedback?.invoke(include)
-                                ?: service?.productFeedbackPreview(include)
-                        }
-                            .onSuccess { feedbackPreview = it }
-                            .onFailure { feedbackError = it.message ?: feedbackPreviewFailedMessage }
-                        feedbackBusy = false
-                    }
-                }
-                if (feedbackBusy) {
-                    ReadOnlySetting(
-                        stringResource(R.string.feedback_preview_title),
-                        stringResource(R.string.feedback_preview_loading),
-                    )
-                }
-                feedbackError?.let {
-                    ReadOnlySetting(
-                        stringResource(R.string.feedback_preview_failed),
-                        it,
-                    )
-                }
-                SettingsSection(stringResource(R.string.settings_section_reset))
-                SettingAction(
-                    title = stringResource(R.string.settings_reset_engine),
-                    detail = stringResource(R.string.settings_reset_engine_detail),
-                    onClick = { confirmResetEngine = true },
-                    action = stringResource(R.string.action_reset),
-                    enabled = dataManagementEnabled,
-                )
-                SettingAction(
-                    title = stringResource(R.string.settings_clear_all_data),
-                    detail = stringResource(R.string.settings_clear_all_data_detail),
-                    onClick = {
-                        deleteDownloadedFiles = false
-                        confirmClearAllData = true
-                    },
-                    action = stringResource(R.string.action_clear),
-                    enabled = dataManagementEnabled,
-                )
-            }
-        }
+        SettingsSection(stringResource(R.string.settings_section_reset))
+        SettingAction(
+            title = stringResource(R.string.settings_reset_engine),
+            detail = stringResource(R.string.settings_reset_engine_detail),
+            onClick = { confirmResetEngine = true },
+            action = stringResource(R.string.action_reset),
+            enabled = dataManagementEnabled,
+        )
+        SettingAction(
+            title = stringResource(R.string.settings_clear_all_data),
+            detail = stringResource(R.string.settings_clear_all_data_detail),
+            onClick = {
+                deleteDownloadedFiles = false
+                confirmClearAllData = true
+            },
+            action = stringResource(R.string.action_clear),
+            enabled = dataManagementEnabled,
+        )
     }
     if (confirmResetStatistics) {
         AlertDialog(
@@ -1680,10 +1986,10 @@ private fun ProductNavHost(
             text = { Text(stringResource(R.string.product_statistics_reset_warning)) },
             confirmButton = {
                 TextButton(
-                    enabled = service != null,
+                    enabled = connected,
                     onClick = {
                         confirmResetStatistics = false
-                        service?.resetProductStatistics()
+                        model.act { resetProductStatistics() }
                     },
                 ) {
                     Text(stringResource(R.string.action_reset))
@@ -1733,10 +2039,7 @@ private fun ProductNavHost(
                                     feedbackBusy = true
                                     feedbackError = null
                                     productPrivacyScope.launch {
-                                        runCatching {
-                                            onPreviewFeedback?.invoke(include)
-                                                ?: service?.productFeedbackPreview(include)
-                                        }
+                                        runCatching { previewFeedback(include) }
                                             .onSuccess { feedbackPreview = it }
                                             .onFailure {
                                                 feedbackIncludeStatistics = previousInclude
@@ -1768,7 +2071,7 @@ private fun ProductNavHost(
                 TextButton(
                     enabled = !feedbackBusy,
                     onClick = {
-                        onOpenFeedback(feedbackIncludeStatistics, preview.url)
+                        host.onOpenFeedback(feedbackIncludeStatistics, preview.url)
                         feedbackPreview = null
                     },
                 ) {
@@ -1777,7 +2080,7 @@ private fun ProductNavHost(
             },
             dismissButton = {
                 Row {
-                    TextButton(onClick = onOpenPrivacy) {
+                    TextButton(onClick = { host.onOpenPrivacy() }) {
                         Text(stringResource(R.string.action_privacy_policy))
                     }
                     TextButton(onClick = { feedbackPreview = null }) {
@@ -1796,7 +2099,7 @@ private fun ProductNavHost(
                 TextButton(
                     onClick = {
                         confirmResetEngine = false
-                        onResetClientSettings()
+                        host.onResetClientSettings()
                     },
                 ) {
                     Text(stringResource(R.string.action_reset))
@@ -1843,7 +2146,7 @@ private fun ProductNavHost(
                         val delete = deleteDownloadedFiles
                         confirmClearAllData = false
                         deleteDownloadedFiles = false
-                        onClearAllData(delete)
+                        host.onClearAllData(delete)
                     },
                 ) {
                     Text(stringResource(R.string.action_clear_all_data))
@@ -1861,128 +2164,23 @@ private fun ProductNavHost(
             },
         )
     }
-    if (removeTargets.isNotEmpty()) {
-        val remove = { policy: RemovalDataPolicy ->
-            removeTargets.forEach { service?.removeTorrent(it, policy) }
-            // Deleting data can keep the torrent listed for a while, so leave
-            // its detail now; the library shows the removal and any failure.
-            val shown = navController.currentBackStackEntry?.arguments?.getString("torrentId")
-            if (shown in removeTargets) navController.popBackStack()
-            removeTargets = emptySet()
-        }
-        RemoveDialog(
-            count = removeTargets.size,
-            onDismiss = { removeTargets = emptySet() },
-            onKeep = { remove(RemovalDataPolicy.KEEP) },
-            onDelete = { remove(RemovalDataPolicy.DELETE_DATA) },
-        )
-    }
-    removeStorageRoot?.let { rootId ->
-        val roots = state.storage?.roots.orEmpty()
-        val label = roots.singleOrNull { it.rootId == rootId }?.label ?: rootId
-        val using = state.torrents.values.filter { it.storageRoot == rootId }
-        val archived = using.count { it.archived }
-        // The engine makes the first other available folder current.
-        val replacement =
-            roots
-                .filter { it.rootId != rootId && it.availability == StorageRootAvailability.AVAILABLE }
-                .minByOrNull { it.rootId }
-                ?.takeIf { state.storage?.defaultRoot == rootId }
-        val isCurrent = state.storage?.defaultRoot == rootId
-        AlertDialog(
-            onDismissRequest = { removeStorageRoot = null },
-            title = { Text(stringResource(R.string.remove_folder_title, label)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (using.isNotEmpty()) {
-                        Text(
-                            pluralStringResource(
-                                R.plurals.remove_folder_torrents,
-                                using.size,
-                                using.size,
-                            ),
-                        )
-                        if (!deleteFolderData) {
-                            Text(stringResource(R.string.remove_folder_torrents_wait))
-                        }
-                        if (archived > 0) {
-                            Text(
-                                pluralStringResource(
-                                    R.plurals.remove_folder_archived,
-                                    archived,
-                                    archived,
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-                    if (isCurrent) {
-                        Text(
-                            if (replacement != null) {
-                                stringResource(R.string.remove_folder_next_current, replacement.label)
-                            } else {
-                                stringResource(R.string.remove_folder_no_current)
-                            },
-                        )
-                    }
-                    Text(
-                        stringResource(
-                            if (deleteFolderData) {
-                                R.string.remove_folder_delete_scope
-                            } else {
-                                R.string.remove_folder_detail
-                            },
-                        ),
-                    )
-                    if (using.isNotEmpty()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier =
-                                Modifier.fillMaxWidth()
-                                    .clickable { deleteFolderData = !deleteFolderData }
-                                    .semantics(mergeDescendants = true) { role = Role.Checkbox },
-                        ) {
-                            Checkbox(
-                                checked = deleteFolderData,
-                                onCheckedChange = { deleteFolderData = it },
-                            )
-                            Text(stringResource(R.string.remove_folder_delete_files))
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        service?.removeSafRoot(rootId, deleteData = deleteFolderData && using.isNotEmpty())
-                        removeStorageRoot = null
-                        deleteFolderData = false
-                    },
-                ) {
-                    Text(stringResource(R.string.action_remove))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        removeStorageRoot = null
-                        deleteFolderData = false
-                    },
-                ) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            },
-        )
-    }
 }
+
+/** What one detail tab leases: its presentation and, for a paged catalog, the page. */
+private data class DetailPresentationRequest(
+    val presentation: TorrentPresentation,
+    val offset: UInt = 0U,
+)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TorrentDetailScreen(
-    presentationOwner: Any?,
+    model: ProductUiModel,
+    torrentId: String,
+    /** Tells this screen's lease from another screen of the same torrent. */
+    ownerToken: Any,
     focusFile: UInt?,
     torrent: TorrentView?,
-    state: ProductState,
     onBack: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -2002,14 +2200,11 @@ private fun TorrentDetailScreen(
     onDht: () -> Unit,
     onLogs: () -> Unit,
     onSettings: () -> Unit,
-    onPresent: (TorrentPresentation) -> Unit,
     onFileSafetyOverride: (org.rstorrent.session.uniffi.FileView, Boolean) -> Unit,
     onSetFilePriority: (List<org.rstorrent.session.uniffi.FileView>, FilePriority) -> Unit,
     onDownloadFile: (List<org.rstorrent.session.uniffi.FileView>) -> Unit,
     onPlayFile: (org.rstorrent.session.uniffi.FileView) -> Unit,
     onOpenFile: (org.rstorrent.session.uniffi.FileView) -> Unit,
-    onFilePage: (UInt) -> Unit,
-    onTrackerPage: (UInt) -> Unit,
 ) {
     var overflow by remember { mutableStateOf(false) }
     val pager =
@@ -2019,13 +2214,23 @@ private fun TorrentDetailScreen(
         )
     // A file opened from the Library is presented once, on the page that holds it.
     var focusPending by rememberSaveable { mutableStateOf(focusFile != null) }
+    // The catalog pages shown, kept so that returning to the app or to a tab
+    // leases the same page again.
+    var filePage by rememberSaveable {
+        mutableIntStateOf(
+            focusFile?.let { (it / FILE_CATALOG_PAGE_ROWS * FILE_CATALOG_PAGE_ROWS).toInt() } ?: 0,
+        )
+    }
+    var trackerPage by rememberSaveable { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     // File selection lives here so its bars can replace this screen's app bar,
     // with the same mechanics as the Torrents selection.
     var fileSelection by rememberSaveable { mutableStateOf(emptySet<String>()) }
-    val fileCatalog = torrent?.let { state.files[it.torrentId] }
-    val files = remember(fileCatalog?.files) { presentedFiles(fileCatalog) }
-    val selectedFiles = files.filter { it.fileId in fileSelection }
+    // The rows are put in order once, off the main thread, and shared with the tab.
+    val filesSlice by remember(model, torrentId) { model.files(torrentId) }.collect()
+    val fileCatalog = filesSlice.catalog.takeIf { torrent != null }
+    val files = if (fileCatalog == null) emptyList() else filesSlice.files
+    val selectedFiles = remember(files, fileSelection) { files.filter { it.fileId in fileSelection } }
     LaunchedEffect(selectedFiles.size, fileSelection.size, fileCatalog != null) {
         // Skip while the catalog is not loaded so a reconnect keeps the selection.
         if (fileCatalog != null && selectedFiles.size != fileSelection.size) {
@@ -2038,26 +2243,39 @@ private fun TorrentDetailScreen(
         }
     }
     BackHandler(enabled = fileSelection.isNotEmpty()) { fileSelection = emptySet() }
-    // A stopped activity can return to a new service whose presentation
-    // repository has never been told which tab is showing.
-    LaunchedEffect(pager.currentPage, presentationOwner) {
-        val presentation =
-            when (TorrentDetailTab.entries[pager.currentPage]) {
-                TorrentDetailTab.DETAILS,
-                TorrentDetailTab.STATUS,
-                -> TorrentPresentation.SUMMARY
-                TorrentDetailTab.FILES -> TorrentPresentation.FILES
-                TorrentDetailTab.TRACKERS -> TorrentPresentation.TRACKERS
-                TorrentDetailTab.PEERS -> TorrentPresentation.PEERS
-                TorrentDetailTab.PIECES -> TorrentPresentation.PIECES
-            }
-        val focusPage = focusFile?.let { it / FILE_CATALOG_PAGE_ROWS * FILE_CATALOG_PAGE_ROWS }
-        if (presentation == TorrentPresentation.FILES && focusPending && focusPage != null && focusPage > 0U) {
-            onFilePage(focusPage)
-        } else {
-            onPresent(presentation)
+    // The lease follows the page the pager rests on, so a jump across tabs
+    // subscribes once for its destination and never for the tabs in between.
+    val request =
+        when (TorrentDetailTab.entries[pager.settledPage]) {
+            TorrentDetailTab.DETAILS,
+            TorrentDetailTab.STATUS,
+            -> DetailPresentationRequest(TorrentPresentation.SUMMARY)
+            TorrentDetailTab.FILES ->
+                DetailPresentationRequest(TorrentPresentation.FILES, filePage.toUInt())
+            TorrentDetailTab.TRACKERS ->
+                DetailPresentationRequest(TorrentPresentation.TRACKERS, trackerPage.toUInt())
+            TorrentDetailTab.PEERS -> DetailPresentationRequest(TorrentPresentation.PEERS)
+            TorrentDetailTab.PIECES -> DetailPresentationRequest(TorrentPresentation.PIECES)
         }
-    }
+    PresentationLease(
+        model = model,
+        request = request,
+        present = { service, leased ->
+            when (leased.presentation) {
+                TorrentPresentation.FILES,
+                TorrentPresentation.TRACKERS,
+                ->
+                    service.presentCatalogPage(
+                        torrentId,
+                        leased.presentation,
+                        leased.offset,
+                        ownerToken,
+                    )
+                else -> service.presentTorrent(torrentId, leased.presentation, ownerToken)
+            }
+        },
+        release = { it.clearTorrentPresentation(torrentId, ownerToken) },
+    )
     Scaffold(
         topBar = {
             if (fileSelection.isNotEmpty()) {
@@ -2159,7 +2377,8 @@ private fun TorrentDetailScreen(
                 TorrentDetailTab.entries.forEachIndexed { index, tab ->
                     Tab(
                         selected = pager.currentPage == index,
-                        onClick = { scope.launch { pager.animateScrollToPage(index) } },
+                        // Jumps without animating through the tabs in between.
+                        onClick = { scope.launch { pager.scrollToPage(index) } },
                         text = { Text(stringResource(tab.labelRes)) },
                     )
                 }
@@ -2171,22 +2390,23 @@ private fun TorrentDetailScreen(
                 verticalAlignment = Alignment.Top,
             ) { page ->
                 DetailTabContent(
-                    TorrentDetailTab.entries[page],
-                    torrent,
-                    state,
-                    focusFile.takeIf { focusPending },
-                    { focusPending = false },
-                    fileSelection,
-                    { fileSelection = it },
-                    onFileSafetyOverride,
-                    onSetFilePriority,
-                    onDownloadFile,
-                    onShareFiles,
-                    onPlayFile,
-                    onOpenFile,
-                    onFilePage,
-                    onTrackerPage,
-                    onTransferLimits,
+                    tab = TorrentDetailTab.entries[page],
+                    model = model,
+                    torrent = torrent,
+                    files = filesSlice,
+                    focusFile = focusFile.takeIf { focusPending },
+                    onFocusShown = { focusPending = false },
+                    fileSelection = fileSelection,
+                    onFileSelectionChange = { fileSelection = it },
+                    onFileSafetyOverride = onFileSafetyOverride,
+                    onSetFilePriority = onSetFilePriority,
+                    onDownloadFile = onDownloadFile,
+                    onShareFiles = onShareFiles,
+                    onPlayFile = onPlayFile,
+                    onOpenFile = onOpenFile,
+                    onFilePage = { filePage = it.toInt() },
+                    onTrackerPage = { trackerPage = it.toInt() },
+                    onTransferLimits = onTransferLimits,
                 )
             }
         }
@@ -2196,8 +2416,9 @@ private fun TorrentDetailScreen(
 @Composable
 private fun DetailTabContent(
     tab: TorrentDetailTab,
+    model: ProductUiModel,
     torrent: TorrentView?,
-    state: ProductState,
+    files: ProductFilesSlice,
     focusFile: UInt?,
     onFocusShown: () -> Unit,
     fileSelection: Set<String>,
@@ -2216,11 +2437,14 @@ private fun DetailTabContent(
         CenterMessage(stringResource(R.string.torrent_unavailable))
         return
     }
+    // Each tab follows only what it shows, so piece and peer updates never
+    // recompose the other tabs or the screen around them.
     when (tab) {
-        TorrentDetailTab.DETAILS ->
+        TorrentDetailTab.DETAILS -> {
+            val details by model.torrentDetails.collect()
             TorrentDetails(
                 torrent,
-                state.presentedClientSettings()?.configured,
+                details.globalSettings,
                 onTransferLimits,
                 *buildList {
                     val v1 = torrent.protocolIdentities.v1
@@ -2235,18 +2459,19 @@ private fun DetailTabContent(
                         add(stringResource(R.string.detail_private_torrent) to stringResource(R.string.detail_private_torrent_hint))
                     }
                     add(stringResource(R.string.detail_size) to torrentSizeText(torrent))
-                    state.storage?.roots?.firstOrNull { it.rootId == torrent.storageRoot }?.let {
+                    details.storageRoots.firstOrNull { it.rootId == torrent.storageRoot }?.let {
                         add(stringResource(R.string.detail_save_location) to it.label)
                     }
                     add(stringResource(R.string.detail_downloaded) to formatBytes(torrent.lifetime.downloadedPayloadBytes))
                     add(stringResource(R.string.detail_uploaded) to formatBytes(torrent.lifetime.uploadedPayloadBytes))
                     add(stringResource(R.string.detail_share_ratio) to formatShareRatio(torrent.lifetime.shareRatioHundredths))
                     add(stringResource(R.string.detail_seeding_time) to formatDuration(torrent.lifetime.seedingSeconds))
-                    seedStopProgress(torrent, state.presentedClientSettings()?.configured)?.let {
+                    seedStopProgress(torrent, details.globalSettings)?.let {
                         add(stringResource(R.string.detail_stop_seeding) to seedStopProgressText(it))
                     }
                 }.toTypedArray(),
             )
+        }
         TorrentDetailTab.STATUS ->
             DetailList(
                 *buildList {
@@ -2260,28 +2485,10 @@ private fun DetailTabContent(
                     torrent.error?.let { add(stringResource(R.string.detail_error) to it) }
                 }.toTypedArray(),
             )
-        TorrentDetailTab.PIECES -> {
-            val pieces = state.pieces[torrent.torrentId]
-            if (pieces == null) {
-                CenterMessage(stringResource(R.string.piece_activity_loading))
-            } else {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                    Text(
-                        stringResource(
-                            R.string.pieces_verified,
-                            pieces.verified.sumOf { (it.endExclusive - it.start).toInt() },
-                            pieces.pieceCount.toLong(),
-                        ),
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    PieceMap(pieces.pieceCount, pieces.verified, pieces.active)
-                    DiskSummary(state.disk, torrent.torrentId)
-                }
-            }
-        }
+        TorrentDetailTab.PIECES -> PiecesTab(model, torrent.torrentId)
         TorrentDetailTab.FILES ->
             FilesScreen(
-                catalog = state.files[torrent.torrentId],
+                catalog = files.catalog,
                 archived = torrent.archived,
                 selection = fileSelection,
                 onSelectionChange = onFileSelectionChange,
@@ -2291,19 +2498,62 @@ private fun DetailTabContent(
                 onShare = onShareFiles,
                 onPlay = onPlayFile,
                 onOpen = onOpenFile,
-                mediaLaunchPending = state.mediaLaunchPending,
+                mediaLaunchPending = files.mediaLaunchPending,
                 onPage = onFilePage,
                 focusFile = focusFile,
                 onFocusShown = onFocusShown,
+                presented = files.files,
             )
-        TorrentDetailTab.TRACKERS ->
-            TrackersScreen(state.trackers[torrent.torrentId], onTrackerPage)
-        TorrentDetailTab.PEERS ->
-            PeersScreen(
-                state.peers[torrent.torrentId]?.values,
-                state.swarms[torrent.torrentId],
-            )
+        TorrentDetailTab.TRACKERS -> {
+            val trackers by
+                remember(model, torrent.torrentId) { model.trackers(torrent.torrentId) }.collect()
+            TrackersScreen(trackers, onTrackerPage)
+        }
+        TorrentDetailTab.PEERS -> {
+            val peers by
+                remember(model, torrent.torrentId) { model.peers(torrent.torrentId) }.collect()
+            PeersScreen(peers.peers?.values, peers.swarm)
+        }
     }
+}
+
+@Composable
+private fun PiecesTab(
+    model: ProductUiModel,
+    torrentId: String,
+) {
+    val pieces by remember(model, torrentId) { model.pieces(torrentId) }.collect()
+    val activity = pieces
+    if (activity == null) {
+        CenterMessage(stringResource(R.string.piece_activity_loading))
+        return
+    }
+    val verifiedCount =
+        remember(activity.verified) {
+            activity.verified.sumOf { (it.endExclusive - it.start).toInt() }
+        }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        Text(
+            stringResource(
+                R.string.pieces_verified,
+                verifiedCount,
+                activity.pieceCount.toLong(),
+            ),
+        )
+        Spacer(Modifier.height(12.dp))
+        PieceMap(activity.pieceCount, activity.verified, activity.active)
+        PieceDiskSummary(model, torrentId)
+    }
+}
+
+/** The disk pipeline has its own update rate; only this card follows it. */
+@Composable
+private fun PieceDiskSummary(
+    model: ProductUiModel,
+    torrentId: String,
+) {
+    val disk by model.disk.collect()
+    DiskSummary(disk, torrentId)
 }
 
 @Composable
@@ -2369,16 +2619,23 @@ private fun DetailList(vararg rows: Pair<String, String>) {
     }
 }
 
+/** The diagnostic filter the Logs screen leases. */
+private data class LogsRequest(
+    val profile: DiagnosticProfile,
+    val severity: DiagnosticSeverity,
+    val category: String,
+    val torrentOnly: Boolean,
+    val selectedTorrent: String?,
+)
+
 @Composable
 private fun LogsShell(
-    events: List<DiagnosticEvent>,
-    sourceEvicted: String,
-    localEvicted: ULong,
-    resets: ULong,
-    selectedTorrent: String?,
-    service: ProductEngineService?,
+    model: ProductUiModel,
     onBack: () -> Unit,
 ) {
+    val logs by model.logs.collect()
+    val events = logs.events
+    val selectedTorrent = logs.selectedTorrent
     var profileName by rememberSaveable { mutableStateOf(DiagnosticProfile.NORMAL.name) }
     var severityName by rememberSaveable { mutableStateOf(DiagnosticSeverity.INFO.name) }
     var category by rememberSaveable { mutableStateOf("") }
@@ -2386,101 +2643,139 @@ private fun LogsShell(
     var profileMenu by remember { mutableStateOf(false) }
     var severityMenu by remember { mutableStateOf(false) }
     var categoryMenu by remember { mutableStateOf(false) }
-    LaunchedEffect(profileName, severityName, category, torrentOnly, selectedTorrent, service) {
-        service?.configureDiagnostics(
-            DiagnosticProfile.valueOf(profileName),
-            DiagnosticSeverity.valueOf(severityName),
-            category.takeIf(String::isNotEmpty)?.let { listOf(DiagnosticCategory(it)) }.orEmpty(),
-            torrentOnly && selectedTorrent != null,
-        )
-    }
-    SettingsPage(stringResource(R.string.logs_title), onBack) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Box {
-                TextButton(onClick = { profileMenu = true }) {
-                    Text(stringResource(R.string.logs_profile, profileName.lowercase()))
-                }
-                DropdownMenu(profileMenu, onDismissRequest = { profileMenu = false }) {
-                    DiagnosticProfile.entries.forEach { profile ->
-                        DropdownMenuItem(
-                            text = { Text(profile.name.lowercase()) },
-                            onClick = { profileName = profile.name; profileMenu = false },
+    // Diagnostics are delivered only while this screen is started: a release
+    // build leases them for the open Logs screen and stops when it closes or
+    // the app goes to the background.
+    PresentationLease(
+        model = model,
+        request =
+            LogsRequest(
+                DiagnosticProfile.valueOf(profileName),
+                DiagnosticSeverity.valueOf(severityName),
+                category,
+                torrentOnly && selectedTorrent != null,
+                selectedTorrent,
+            ),
+        present = { service, request ->
+            service.configureDiagnostics(
+                request.profile,
+                request.severity,
+                request.category.takeIf(String::isNotEmpty)?.let { listOf(DiagnosticCategory(it)) }.orEmpty(),
+                request.torrentOnly,
+            )
+            service.setDiagnosticsActive(true)
+        },
+        release = { it.setDiagnosticsActive(false) },
+    )
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.logs_title)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back),
                         )
                     }
-                }
-            }
-            Box {
-                TextButton(onClick = { severityMenu = true }) {
-                    Text(stringResource(R.string.logs_minimum, severityName.lowercase()))
-                }
-                DropdownMenu(severityMenu, onDismissRequest = { severityMenu = false }) {
-                    DiagnosticSeverity.entries.forEach { severity ->
-                        DropdownMenuItem(
-                            text = { Text(severity.name.lowercase()) },
-                            onClick = { severityName = severity.name; severityMenu = false },
-                        )
+                },
+            )
+        },
+    ) { padding ->
+        // Only the rows on screen are composed; the controls scroll with them.
+        LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+            item("filters", contentType = "controls") {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box {
+                        TextButton(onClick = { profileMenu = true }) {
+                            Text(stringResource(R.string.logs_profile, profileName.lowercase()))
+                        }
+                        DropdownMenu(profileMenu, onDismissRequest = { profileMenu = false }) {
+                            DiagnosticProfile.entries.forEach { profile ->
+                                DropdownMenuItem(
+                                    text = { Text(profile.name.lowercase()) },
+                                    onClick = { profileName = profile.name; profileMenu = false },
+                                )
+                            }
+                        }
+                    }
+                    Box {
+                        TextButton(onClick = { severityMenu = true }) {
+                            Text(stringResource(R.string.logs_minimum, severityName.lowercase()))
+                        }
+                        DropdownMenu(severityMenu, onDismissRequest = { severityMenu = false }) {
+                            DiagnosticSeverity.entries.forEach { severity ->
+                                DropdownMenuItem(
+                                    text = { Text(severity.name.lowercase()) },
+                                    onClick = { severityName = severity.name; severityMenu = false },
+                                )
+                            }
+                        }
                     }
                 }
-            }
-        }
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(Modifier.weight(1f)) {
-                TextButton(onClick = { categoryMenu = true }) {
-                    Text(
-                        stringResource(
-                            R.string.logs_category,
-                            category.ifEmpty { stringResource(R.string.logs_all) },
-                        ),
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        TextButton(onClick = { categoryMenu = true }) {
+                            Text(
+                                stringResource(
+                                    R.string.logs_category,
+                                    category.ifEmpty { stringResource(R.string.logs_all) },
+                                ),
+                            )
+                        }
+                        DropdownMenu(categoryMenu, onDismissRequest = { categoryMenu = false }) {
+                            LOG_CATEGORIES.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(option.ifEmpty { stringResource(R.string.logs_all) })
+                                    },
+                                    onClick = { category = option; categoryMenu = false },
+                                )
+                            }
+                        }
+                    }
+                    Text(stringResource(R.string.logs_current_torrent))
+                    Switch(
+                        checked = torrentOnly && selectedTorrent != null,
+                        onCheckedChange = { torrentOnly = it },
+                        enabled = selectedTorrent != null,
                     )
                 }
-                DropdownMenu(categoryMenu, onDismissRequest = { categoryMenu = false }) {
-                    LOG_CATEGORIES.forEach { option ->
-                        DropdownMenuItem(
-                            text = {
-                                Text(option.ifEmpty { stringResource(R.string.logs_all) })
-                            },
-                            onClick = { category = option; categoryMenu = false },
+                HorizontalDivider()
+            }
+            item("delivery-health", contentType = "health") {
+                ListItem(
+                    headlineContent = { Text(stringResource(R.string.logs_delivery_health)) },
+                    supportingContent = {
+                        Text(
+                            stringResource(
+                                R.string.logs_delivery_summary,
+                                logs.sourceEvicted,
+                                logs.localEvicted.toLong(),
+                                logs.resets.toLong(),
+                            ),
                         )
-                    }
+                    },
+                )
+                HorizontalDivider()
+            }
+            if (events.isEmpty()) {
+                item("empty", contentType = "empty") {
+                    Text(
+                        stringResource(R.string.logs_empty),
+                        modifier = Modifier.padding(24.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
-            Text(stringResource(R.string.logs_current_torrent))
-            Switch(
-                checked = torrentOnly && selectedTorrent != null,
-                onCheckedChange = { torrentOnly = it },
-                enabled = selectedTorrent != null,
-            )
-        }
-        HorizontalDivider()
-        ListItem(
-            headlineContent = { Text(stringResource(R.string.logs_delivery_health)) },
-            supportingContent = {
-                Text(
-                    stringResource(
-                        R.string.logs_delivery_summary,
-                        sourceEvicted,
-                        localEvicted.toLong(),
-                        resets.toLong(),
-                    ),
-                )
-            },
-        )
-        HorizontalDivider()
-        if (events.isEmpty()) {
-            Text(
-                stringResource(R.string.logs_empty),
-                modifier = Modifier.padding(24.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        } else {
             // Newest first: the latest event is visible without scrolling.
-            events.takeLast(200).asReversed().forEach { event ->
+            items(events, key = { it.sequence }, contentType = { "log" }) { event ->
                 ListItem(
                     headlineContent = { Text(event.code, fontFamily = FontFamily.Monospace) },
                     supportingContent = {

@@ -97,10 +97,13 @@ internal fun PendingFileSelectionDialog(
         lastPageRequest = null
     }
 
+    // Up to three cached pages; flattened once per page change, not per frame.
     val rows =
-        pages.values
-            .sortedBy(CachedSelectionPage::offset)
-            .flatMap(CachedSelectionPage::rows)
+        remember(pages) {
+            pages.values
+                .sortedBy(CachedSelectionPage::offset)
+                .flatMap(CachedSelectionPage::rows)
+        }
     LaunchedEffect(listState, rows, pages) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo }
             .map { visible -> visible.firstOrNull()?.index to visible.lastOrNull()?.index }
@@ -214,7 +217,7 @@ internal fun PendingFileSelectionDialog(
                         state = listState,
                         modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 420.dp),
                     ) {
-                        items(rows.size, key = { rows[it].fileId }) { index ->
+                        items(rows.size, key = { rows[it].fileId }, contentType = { "file" }) { index ->
                             val file = rows[index]
                             val checked = draft.selected(file)
                             Row(

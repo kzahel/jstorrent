@@ -17,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -39,7 +40,10 @@ internal fun TrackersScreen(
         ProductLoading(stringResource(R.string.tracker_catalog_title))
         return
     }
-    val trackers = catalog.trackers.values.sortedWith(compareBy({ it.tier }, { it.url }))
+    val trackers =
+        remember(catalog.trackers) {
+            catalog.trackers.values.sortedWith(compareBy({ it.tier }, { it.url }))
+        }
     LazyColumn(Modifier.fillMaxSize()) {
         item("summary") {
             ListItem(
@@ -57,7 +61,7 @@ internal fun TrackersScreen(
             HorizontalDivider()
             CatalogPager(catalog.page, onPage)
         }
-        items(trackers, key = { it.trackerId }) { tracker ->
+        items(trackers, key = { it.trackerId }, contentType = { "tracker" }) { tracker ->
             ListItem(
                 headlineContent = {
                     Text(tracker.url, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -133,7 +137,7 @@ internal fun PeersScreen(
         ProductLoading(stringResource(R.string.peer_catalog_title))
         return
     }
-    val rows = peers.orEmpty().sortedBy(PeerView::remoteEndpoint)
+    val rows = remember(peers) { peers.orEmpty().sortedBy(PeerView::remoteEndpoint) }
     LazyColumn(Modifier.fillMaxSize()) {
         item("summary") {
             ListItem(
@@ -162,7 +166,7 @@ internal fun PeersScreen(
             HorizontalDivider()
         }
         // The summary already reads "0 connected peers" when the list is empty.
-        items(rows, key = PeerView::connectionId) { peer -> PeerRow(peer) }
+        items(rows, key = PeerView::connectionId, contentType = { "peer" }) { peer -> PeerRow(peer) }
     }
 }
 
@@ -199,7 +203,10 @@ private fun PeerRow(peer: PeerView) {
 
 @Composable
 internal fun DiskSummary(disk: DiskViewState?, torrentId: String) {
-    val rows = disk?.pieces?.values?.filter { it.torrentId == torrentId }.orEmpty()
+    val rows =
+        remember(disk?.pieces, torrentId) {
+            disk?.pieces?.values?.count { it.torrentId == torrentId } ?: 0
+        }
     Card(Modifier.fillMaxWidth().padding(top = 16.dp)) {
         Column(Modifier.padding(12.dp)) {
             Text(stringResource(R.string.storage_pipeline), fontWeight = FontWeight.SemiBold)
@@ -211,7 +218,7 @@ internal fun DiskSummary(disk: DiskViewState?, torrentId: String) {
                         R.string.storage_pipeline_summary,
                         disk.pipeline.pressure.name.lowercase(),
                         formatBytes(disk.pipeline.residentBytes),
-                        rows.size,
+                        rows,
                     ),
                 )
                 Text(

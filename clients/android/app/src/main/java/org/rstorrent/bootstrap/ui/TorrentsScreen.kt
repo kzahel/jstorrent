@@ -1,7 +1,5 @@
 package org.rstorrent.bootstrap.ui
 
-import org.rstorrent.bootstrap.checkingStorage
-
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -78,7 +76,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -101,20 +98,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.rstorrent.bootstrap.ProductState
+import org.rstorrent.bootstrap.ProductUiModel
 import org.rstorrent.bootstrap.R
-import org.rstorrent.bootstrap.classifyProductLifetimeTorrentViews
 import org.rstorrent.bootstrap.productOngoingNotificationText
 import org.rstorrent.session.uniffi.ApplicationNetworkPrerequisiteView
 import org.rstorrent.session.uniffi.ApplicationNetworkRuntimeState
 import org.rstorrent.session.uniffi.RemovalState
-import org.rstorrent.session.uniffi.SpeedMetric
 import org.rstorrent.session.uniffi.TorrentOperationalState
 import org.rstorrent.session.uniffi.TorrentView
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun TorrentsScreen(
-    state: ProductState,
+    model: ProductUiModel,
+    /** Hoisted so the primary navigation can give way to the selection bar in the same frame. */
+    selection: Set<String>,
+    onSelectionChange: (Set<String>) -> Unit,
     notificationsGranted: Boolean,
     onEnableBackgroundDownloads: () -> Unit,
     backgroundControlsEnabled: Boolean,
@@ -141,34 +140,31 @@ internal fun TorrentsScreen(
     onLogs: () -> Unit,
     onSettings: () -> Unit,
     onShutdown: () -> Unit,
-    onSelectionModeChange: (Boolean) -> Unit = {},
 ) {
     var filterName by rememberSaveable { mutableStateOf(TorrentFilter.ALL.name) }
     var sortName by rememberSaveable { mutableStateOf(TorrentSort.STABLE.name) }
     var addOpen by rememberSaveable { mutableStateOf(false) }
     var sortOpen by remember { mutableStateOf(false) }
     var overflowOpen by remember { mutableStateOf(false) }
-    var selection by rememberSaveable { mutableStateOf(emptySet<String>()) }
     var backgroundOfferDismissed by rememberSaveable { mutableStateOf(false) }
     var migrationGuidanceDismissed by rememberSaveable { mutableStateOf(false) }
     val filter = TorrentFilter.valueOf(filterName)
     val sort = TorrentSort.valueOf(sortName)
-    val torrents = filteredAndSortedTorrents(state.torrents.values, filter, sort)
+    // Rates, diagnostics and piece activity are not in these slices, so their
+    // ticks do not recompose this screen (Tactical 406).
+    val state by model.torrentsChrome.collect()
+    val list by remember(model, filter, sort) { model.torrentList(filter, sort) }.collect()
+    val torrents = list.rows
     // Selection follows the visible tab: rows that leave it (for example after
     // archiving) drop out, and the selected rows keep their list order.
-    val selectedTorrents = torrents.filter { it.torrentId in selection }
+    val selectedTorrents = remember(torrents, selection) { torrents.filter { it.torrentId in selection } }
     LaunchedEffect(selectedTorrents.size, selection.size, state.ready) {
         // Skip while the torrent list is not loaded so a reconnect keeps the selection.
         if (state.ready && selectedTorrents.size != selection.size) {
-            selection = selectedTorrents.mapTo(mutableSetOf(), TorrentView::torrentId)
+            onSelectionChange(selectedTorrents.mapTo(mutableSetOf(), TorrentView::torrentId))
         }
     }
-    BackHandler(enabled = selection.isNotEmpty()) { selection = emptySet() }
-    // The selection bar replaces the primary navigation while it is shown.
-    val selectionMode = selection.isNotEmpty()
-    LaunchedEffect(selectionMode) { onSelectionModeChange(selectionMode) }
-    DisposableEffect(Unit) { onDispose { onSelectionModeChange(false) } }
-    val networkRuntime = state.clientSettings?.applicationNetwork
+    BackHandler(enabled = selection.isNotEmpty()) { onSelectionChange(emptySet()) }
     val waitingForUnmeteredNetwork = state.waitingForUnmeteredNetwork
     val stateError = state.error?.let { productErrorText(it) }
     val sortDescription = stringResource(R.string.a11y_sort_torrents)
@@ -181,14 +177,14 @@ internal fun TorrentsScreen(
                 SelectionTopBar(
                     count = selection.size,
                     allSelected = selectedTorrents.size == torrents.size,
-                    onClear = { selection = emptySet() },
+                    onClear = { onSelectionChange(emptySet()) },
                     onSelectAll = {
-                        selection = torrents.mapTo(mutableSetOf(), TorrentView::torrentId)
+                        onSelectionChange(torrents.mapTo(mutableSetOf(), TorrentView::torrentId))
                     },
                 )
             } else {
                 TopAppBar(
-                    title = { PrimaryTitle(state, onSpeed) },
+                    title = { PrimaryTitle(model, onSpeed) },
                     actions = {
                         Box {
                             IconButton(
@@ -226,16 +222,8 @@ internal fun TorrentsScreen(
                             PrimaryOverflowMenu(
                                 expanded = overflowOpen,
                                 onDismiss = { overflowOpen = false },
-                                onPauseAll = {
-                                    state.torrents.values
-                                        .targetsFor(TorrentAction.PAUSE)
-                                        .forEach(onPause)
-                                },
-                                onResumeAll = {
-                                    state.torrents.values
-                                        .targetsFor(TorrentAction.START)
-                                        .forEach(onResume)
-                                },
+                                onPauseAll = { model.targetsFor(TorrentAction.PAUSE).forEach(onPause) },
+                                onResumeAll = { model.targetsFor(TorrentAction.START).forEach(onResume) },
                                 onSelectStorage = onSelectStorage,
                                 onAddTestTorrents = onAddTestTorrents,
                                 onSpeed = onSpeed,
@@ -269,11 +257,11 @@ internal fun TorrentsScreen(
                     onPause = { it.forEach(onPause) },
                     onArchive = {
                         onArchive(it)
-                        selection = emptySet()
+                        onSelectionChange(emptySet())
                     },
                     onRestore = {
                         onRestore(it)
-                        selection = emptySet()
+                        onSelectionChange(emptySet())
                     },
                     onRemove = { onRemove(it.toSet()) },
                     onMoveTop = onMoveTop,
@@ -294,7 +282,7 @@ internal fun TorrentsScreen(
                         selected = candidate == filter,
                         onClick = {
                             filterName = candidate.name
-                            selection = emptySet()
+                            onSelectionChange(emptySet())
                         },
                         text = { Text(stringResource(candidate.labelRes)) },
                     )
@@ -305,7 +293,7 @@ internal fun TorrentsScreen(
                 contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (state.legacyChromeOsMigration && !migrationGuidanceDismissed && state.lifecycle.companionConnections == 0) {
+                if (state.legacyChromeOsMigration && !migrationGuidanceDismissed && state.companionConnections == 0) {
                     item("legacy-chromeos-migration") {
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Text(
@@ -333,9 +321,7 @@ internal fun TorrentsScreen(
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    if (networkRuntime?.state ==
-                                        ApplicationNetworkRuntimeState.DEGRADED
-                                    ) {
+                                    if (state.networkDegraded) {
                                         stringResource(R.string.library_waiting_unmetered_degraded)
                                     } else {
                                         stringResource(R.string.library_waiting_unmetered_detail)
@@ -377,7 +363,7 @@ internal fun TorrentsScreen(
                                     },
                                 ),
                             onAction = {
-                                val rootId = state.storage?.defaultRoot
+                                val rootId = state.defaultRoot
                                 if (rootId == null) onSelectStorage() else onRepairStorage(rootId)
                             },
                         )
@@ -385,13 +371,13 @@ internal fun TorrentsScreen(
                 }
                 if (
                     state.ready && state.storageRootReady && !state.checkingStorage &&
-                        !state.lifecycle.effectiveBackgroundDownloads && !backgroundOfferDismissed
+                        !state.effectiveBackgroundDownloads && !backgroundOfferDismissed
                 ) {
                     item("background-setup") {
                         SetupCard(
                             title = stringResource(R.string.library_background_title),
                             detail = stringResource(
-                                if (notificationsGranted) R.string.library_background_offer
+                                if (notificationsGranted && state.backgroundNotificationsAllowed) R.string.library_background_offer
                                 else R.string.library_background_permission,
                             ),
                             action = stringResource(R.string.action_enable),
@@ -399,7 +385,7 @@ internal fun TorrentsScreen(
                             actionEnabled = backgroundControlsEnabled,
                             onDismiss = { backgroundOfferDismissed = true },
                         )
-                        state.lifecycle.preferenceError?.let {
+                        state.lifecyclePreferenceError?.let {
                             Text(productErrorText(it), color = MaterialTheme.colorScheme.error)
                         }
                     }
@@ -422,17 +408,20 @@ internal fun TorrentsScreen(
                     item("empty") {
                         EmptyTorrents(
                             filter = filter,
-                            noTorrents = state.torrents.isEmpty(),
-                            canViewAll = filter != TorrentFilter.ALL &&
-                                state.torrents.values.any(TorrentFilter.ALL::matches),
+                            noTorrents = list.total == 0,
+                            canViewAll = filter != TorrentFilter.ALL && list.anyUnarchived,
                             onViewAll = {
                                 filterName = TorrentFilter.ALL.name
-                                selection = emptySet()
+                                onSelectionChange(emptySet())
                             },
                         )
                     }
                 }
-                items(if (state.checkingStorage) emptyList() else torrents, key = TorrentView::torrentId) { torrent ->
+                items(
+                    if (state.checkingStorage) emptyList() else torrents,
+                    key = TorrentView::torrentId,
+                    contentType = { "torrent" },
+                ) { torrent ->
                     TorrentCard(
                         torrent = torrent,
                         selected = torrent.torrentId in selection,
@@ -441,10 +430,10 @@ internal fun TorrentsScreen(
                             if (selection.isEmpty()) {
                                 onOpenTorrent(torrent.torrentId)
                             } else {
-                                selection = selection.toggle(torrent.torrentId)
+                                onSelectionChange(selection.toggle(torrent.torrentId))
                             }
                         },
-                        onLongClick = { selection = selection.toggle(torrent.torrentId) },
+                        onLongClick = { onSelectionChange(selection.toggle(torrent.torrentId)) },
                         onPause = { onPause(torrent.torrentId) },
                         onResume = { onResume(torrent.torrentId) },
                     )
@@ -726,7 +715,7 @@ private fun TorrentCard(
 /** The app name and status line shared by the Library and Torrents bars. */
 @Composable
 internal fun PrimaryTitle(
-    state: ProductState,
+    model: ProductUiModel,
     onSpeed: () -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -734,11 +723,7 @@ internal fun PrimaryTitle(
         Spacer(Modifier.size(10.dp))
         Column {
             Text(stringResource(R.string.app_name), fontWeight = FontWeight.SemiBold)
-            ProductStatusLine(
-                state = state,
-                waitingForUnmeteredNetwork = state.waitingForUnmeteredNetwork,
-                onSpeed = onSpeed,
-            )
+            ProductStatusLine(model, onSpeed)
         }
     }
 }
@@ -757,31 +742,32 @@ internal val ProductState.waitingForUnmeteredNetwork: Boolean
  */
 @Composable
 private fun ProductStatusLine(
-    state: ProductState,
-    waitingForUnmeteredNetwork: Boolean,
+    model: ProductUiModel,
     onSpeed: () -> Unit,
 ) {
+    // Only this line follows the session rates.
+    val state by model.status.collect()
     val style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
     val color = MaterialTheme.colorScheme.onSurfaceVariant
     val blocked =
         when {
             !state.ready -> R.string.status_starting
             state.checkingStorage -> R.string.status_checking_storage
-            waitingForUnmeteredNetwork -> R.string.status_waiting_unmetered
+            state.waitingForUnmeteredNetwork -> R.string.status_waiting_unmetered
             else -> null
         }
     if (blocked != null) {
         Text(stringResource(blocked), style = style, color = color)
         return
     }
-    val rates = state.currentRates?.rates?.associate { it.metric to it.bytes }.orEmpty()
-    val download = rates[SpeedMetric.PAYLOAD_RECEIVED]
-    val upload = rates[SpeedMetric.PAYLOAD_UPLOADED]
-    val idle = (download?.toULongOrNull() ?: 0UL) == 0UL && (upload?.toULongOrNull() ?: 0UL) == 0UL
+    val download = state.downloadRate
+    val upload = state.uploadRate
+    val idle = state.idle
+    val idleMessage = state.idleMessage
     val speedLabel = stringResource(R.string.library_menu_speed)
     val label =
-        if (idle && !classifyProductLifetimeTorrentViews(state.torrents.values).isEmpty) {
-            LocalContext.current.productOngoingNotificationText(state)
+        if (idleMessage != null) {
+            LocalContext.current.productOngoingNotificationText(idleMessage)
         } else if (idle) stringResource(R.string.status_idle)
         else stringResource(R.string.status_rates, formatRate(download), formatRate(upload))
     val description =

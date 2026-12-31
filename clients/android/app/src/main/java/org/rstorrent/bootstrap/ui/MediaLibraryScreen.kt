@@ -86,9 +86,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import org.rstorrent.bootstrap.AndroidMediaPlaybackPolicy
-import org.rstorrent.bootstrap.LibraryMediaRequest
 import org.rstorrent.bootstrap.LibraryMediaViewState
-import org.rstorrent.bootstrap.ProductState
+import org.rstorrent.bootstrap.ProductUiModel
 import org.rstorrent.bootstrap.R
 import org.rstorrent.session.uniffi.LibraryAvailabilityFilter
 import org.rstorrent.session.uniffi.LibraryGroupView
@@ -102,14 +101,14 @@ private const val SEARCH_DEBOUNCE_MILLIS = 300L
 /**
  * Video and audio across every torrent (Tactical 376). The screen leases one
  * page for its current request and shows a page only when it answers that
- * request, so an earlier preset or search is never presented as current.
+ * request, so an earlier preset or search is never presented as current. The
+ * lease is held while the screen is started; the last page of a request stays
+ * in the state, so returning to the Library shows it at once.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MediaLibraryScreen(
-    state: ProductState,
-    presentationOwner: Any?,
-    onPresent: (LibraryMediaRequest) -> Unit,
+    model: ProductUiModel,
     onOpenTorrent: (String) -> Unit,
     onShowInTorrent: (LibraryMediaItemView) -> Unit,
     onPlay: (LibraryMediaItemView) -> Unit,
@@ -140,8 +139,14 @@ internal fun MediaLibraryScreen(
         delay(SEARCH_DEBOUNCE_MILLIS)
         browse = browse.copy(text = searchInput, page = 0)
     }
+    val state by model.library.collect()
     val request = libraryMediaRequest(browse)
-    LaunchedEffect(presentationOwner, request) { onPresent(request) }
+    PresentationLease(
+        model = model,
+        request = request,
+        present = { service, leased -> service.presentLibrary(leased) },
+        release = { it.presentLibrary(null) },
+    )
     // A new query starts at the top; returning from a torrent keeps the position.
     var shownRequest by remember { mutableStateOf(request) }
     LaunchedEffect(request) {
@@ -240,7 +245,7 @@ internal fun MediaLibraryScreen(
                     )
                 else ->
                     TopAppBar(
-                        title = { PrimaryTitle(state, onSpeed) },
+                        title = { PrimaryTitle(model, onSpeed) },
                         actions = {
                             IconButton(onClick = { searchOpen = true }) {
                                 Icon(
@@ -265,14 +270,10 @@ internal fun MediaLibraryScreen(
                                     expanded = overflowOpen,
                                     onDismiss = { overflowOpen = false },
                                     onPauseAll = {
-                                        state.torrents.values
-                                            .targetsFor(TorrentAction.PAUSE)
-                                            .forEach(onPause)
+                                        model.targetsFor(TorrentAction.PAUSE).forEach(onPause)
                                     },
                                     onResumeAll = {
-                                        state.torrents.values
-                                            .targetsFor(TorrentAction.START)
-                                            .forEach(onResume)
+                                        model.targetsFor(TorrentAction.START).forEach(onResume)
                                     },
                                     onSelectStorage = onSelectStorage,
                                     onAddTestTorrents = onAddTestTorrents,
@@ -509,11 +510,11 @@ private fun LibraryPage(
                 EmptyMediaLibrary(libraryEmpty, onShowAll)
             }
         }
-        items(page.groups, key = { "group-${it.groupId}" }) { group ->
+        items(page.groups, key = { "group-${it.groupId}" }, contentType = { "group" }) { group ->
             LibraryGroupRow(group) { onOpenGroup(group) }
             HorizontalDivider()
         }
-        items(page.items, key = { "item-${it.itemId}" }) { item ->
+        items(page.items, key = { "item-${it.itemId}" }, contentType = { "item" }) { item ->
             LibraryItemRow(
                 item = item,
                 mediaLaunchPending = mediaLaunchPending,

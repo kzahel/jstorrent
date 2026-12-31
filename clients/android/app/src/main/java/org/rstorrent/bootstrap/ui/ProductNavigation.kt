@@ -1,6 +1,7 @@
 package org.rstorrent.bootstrap.ui
 
 import androidx.annotation.StringRes
+import java.util.EnumSet
 import java.util.Locale
 import org.rstorrent.bootstrap.R
 import org.rstorrent.session.uniffi.TorrentOperationalState
@@ -51,15 +52,7 @@ enum class TorrentFilter(
     private fun matchesUnarchived(torrent: TorrentView): Boolean =
         when (this) {
             ALL, ARCHIVED -> true
-            ACTIVE ->
-                torrent.operationalState in
-                    setOf(
-                        TorrentOperationalState.STARTING,
-                        TorrentOperationalState.DOWNLOADING,
-                        TorrentOperationalState.CHECKING,
-                        TorrentOperationalState.STOPPING,
-                        TorrentOperationalState.SEEDING,
-                    )
+            ACTIVE -> torrent.operationalState in ACTIVE_OPERATIONAL_STATES
             QUEUED -> torrent.operationalState == TorrentOperationalState.QUEUED
             FINISHED -> torrent.state == TorrentState.COMPLETE
         }
@@ -73,26 +66,65 @@ enum class TorrentSort(
     DOWNLOAD_SPEED(R.string.library_sort_download_speed),
 }
 
+/** Built once: the Active tab tests every torrent on each list update. */
+private val ACTIVE_OPERATIONAL_STATES: Set<TorrentOperationalState> =
+    EnumSet.of(
+        TorrentOperationalState.STARTING,
+        TorrentOperationalState.DOWNLOADING,
+        TorrentOperationalState.CHECKING,
+        TorrentOperationalState.STOPPING,
+        TorrentOperationalState.SEEDING,
+    )
+
+private val STABLE_ORDER: Comparator<TorrentView> =
+    compareBy<TorrentView> { it.downloadQueuePosition ?: UInt.MAX_VALUE }
+        .thenBy(TorrentView::torrentId)
+
+/** A torrent with its sort key, so the key is derived once and not per comparison. */
+private class KeyedTorrent<K>(
+    val key: K,
+    val name: String,
+    val torrent: TorrentView,
+)
+
+private val NAME_ORDER: Comparator<KeyedTorrent<String>> =
+    compareBy<KeyedTorrent<String>> { it.key }.thenBy { it.torrent.torrentId }
+
+private val DOWNLOAD_SPEED_ORDER: Comparator<KeyedTorrent<ULong>> =
+    compareByDescending<KeyedTorrent<ULong>> { it.key }.thenBy { it.name }
+
+/**
+ * The rows of one tab in one order. Ties keep the order of [torrents]. A
+ * large list runs this off the main thread (Tactical 406).
+ */
 internal fun filteredAndSortedTorrents(
     torrents: Collection<TorrentView>,
     filter: TorrentFilter,
     sort: TorrentSort,
 ): List<TorrentView> {
-    val comparator =
-        when (sort) {
-            TorrentSort.STABLE ->
-                compareBy<TorrentView> { it.downloadQueuePosition ?: UInt.MAX_VALUE }
-                    .thenBy(TorrentView::torrentId)
-            TorrentSort.NAME ->
-                compareBy<TorrentView> {
-                    torrentPresentationName(it).lowercase(Locale.ROOT)
-                }.thenBy(TorrentView::torrentId)
-            TorrentSort.DOWNLOAD_SPEED ->
-                compareByDescending<TorrentView> {
-                    it.payloadDownloadRateBytes.toULongOrNull() ?: 0UL
-                }.thenBy(::torrentPresentationName)
-        }
-    return torrents.filter(filter::matches).sortedWith(comparator)
+    val matching = torrents.filter(filter::matches)
+    return when (sort) {
+        TorrentSort.STABLE -> matching.sortedWith(STABLE_ORDER)
+        TorrentSort.NAME ->
+            matching
+                .map {
+                    val name = torrentPresentationName(it)
+                    KeyedTorrent(name.lowercase(Locale.ROOT), name, it)
+                }
+                .sortedWith(NAME_ORDER)
+                .map(KeyedTorrent<String>::torrent)
+        TorrentSort.DOWNLOAD_SPEED ->
+            matching
+                .map {
+                    KeyedTorrent(
+                        it.payloadDownloadRateBytes.toULongOrNull() ?: 0UL,
+                        torrentPresentationName(it),
+                        it,
+                    )
+                }
+                .sortedWith(DOWNLOAD_SPEED_ORDER)
+                .map(KeyedTorrent<ULong>::torrent)
+    }
 }
 
 enum class TorrentDetailTab(

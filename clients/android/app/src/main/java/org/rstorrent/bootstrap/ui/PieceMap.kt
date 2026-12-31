@@ -49,6 +49,12 @@ fun PieceMap(
             RenderGeometry(cells, columns, rows)
         }
     val height = (geometry.rows * 6 + 8).dp
+    // Piece activity arrives several times a second. The cells are bucketed
+    // once per update, not once per cell and active piece on every draw.
+    val cells =
+        remember(piecesTotal, verified, active) {
+            pieceMapCells(piecesTotal, geometry.cells, verified, active)
+        }
 
     Canvas(
         modifier =
@@ -60,43 +66,83 @@ fun PieceMap(
         if (geometry.cells == 0 || geometry.columns == 0) return@Canvas
         val cellWidth = size.width / geometry.columns
         val cellHeight = min(cellWidth, 6.dp.toPx())
-        var verifiedIndex = 0
-        for (cell in 0 until geometry.cells) {
-            val start = bucketStart(cell, geometry.cells, piecesTotal)
-            val end = bucketStart(cell + 1, geometry.cells, piecesTotal)
-            while (
-                verifiedIndex < verified.size &&
-                verified[verifiedIndex].endExclusive.toULong() <= start
-            ) {
-                verifiedIndex += 1
-            }
-            val range = verified.getOrNull(verifiedIndex)
-            val hasVerified =
-                range != null &&
-                    range.start.toULong() < end &&
-                    range.endExclusive.toULong() > start
-            val activeInBucket =
-                active.firstOrNull {
-                    it.pieceIndex.toULong() >= start &&
-                        it.pieceIndex.toULong() < end
+        val cellSize = Size((cellWidth - 2f).coerceAtLeast(1f), (cellHeight - 2f).coerceAtLeast(1f))
+        for (cell in cells.indices) {
+            val color =
+                when (cells[cell]) {
+                    PIECE_CELL_RESPONDED -> respondedColor
+                    PIECE_CELL_REQUESTED -> requestedColor
+                    PIECE_CELL_PARTIAL -> partialColor
+                    PIECE_CELL_VERIFIED -> verifiedColor
+                    else -> emptyColor
                 }
-            val activeColor =
-                when {
-                    activeInBucket == null -> null
-                    activeInBucket.received.isNotEmpty() -> respondedColor
-                    activeInBucket.requested.isNotEmpty() -> requestedColor
-                    else -> partialColor
-                }
-            val color = activeColor ?: if (hasVerified) verifiedColor else emptyColor
             val column = cell % geometry.columns
             val row = cell / geometry.columns
             drawRect(
                 color = color,
                 topLeft = Offset(column * cellWidth + 1f, row * cellHeight + 1f),
-                size = Size((cellWidth - 2f).coerceAtLeast(1f), (cellHeight - 2f).coerceAtLeast(1f)),
+                size = cellSize,
             )
         }
     }
+}
+
+internal const val PIECE_CELL_EMPTY: Byte = 0
+internal const val PIECE_CELL_VERIFIED: Byte = 1
+internal const val PIECE_CELL_PARTIAL: Byte = 2
+internal const val PIECE_CELL_REQUESTED: Byte = 3
+internal const val PIECE_CELL_RESPONDED: Byte = 4
+
+/**
+ * The state of each of [cells] map cells, where cell `i` covers the pieces
+ * from `pieces * i / cells` up to the next cell's start. [verified] is in
+ * ascending order. An active piece outranks verified pieces in its cell, and
+ * the first active piece listed for a cell decides its state.
+ */
+internal fun pieceMapCells(
+    pieces: UInt,
+    cells: Int,
+    verified: List<IndexRange>,
+    active: List<ActivePiece>,
+): ByteArray {
+    val states = ByteArray(cells)
+    if (cells == 0) return states
+    var verifiedIndex = 0
+    for (cell in 0 until cells) {
+        val start = bucketStart(cell, cells, pieces)
+        val end = bucketStart(cell + 1, cells, pieces)
+        while (
+            verifiedIndex < verified.size &&
+            verified[verifiedIndex].endExclusive.toULong() <= start
+        ) {
+            verifiedIndex += 1
+        }
+        val range = verified.getOrNull(verifiedIndex)
+        if (
+            range != null &&
+            range.start.toULong() < end &&
+            range.endExclusive.toULong() > start
+        ) {
+            states[cell] = PIECE_CELL_VERIFIED
+        }
+    }
+    val activeCells = BooleanArray(cells)
+    for (piece in active) {
+        val index = piece.pieceIndex.toULong()
+        if (index >= pieces.toULong()) continue
+        // There are never more cells than pieces, so one cell holds the piece.
+        var cell = (index * cells.toULong() / pieces.toULong()).toInt()
+        while (cell + 1 < cells && bucketStart(cell + 1, cells, pieces) <= index) cell += 1
+        if (activeCells[cell]) continue
+        activeCells[cell] = true
+        states[cell] =
+            when {
+                piece.received.isNotEmpty() -> PIECE_CELL_RESPONDED
+                piece.requested.isNotEmpty() -> PIECE_CELL_REQUESTED
+                else -> PIECE_CELL_PARTIAL
+            }
+    }
+    return states
 }
 
 private data class RenderGeometry(
