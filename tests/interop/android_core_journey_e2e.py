@@ -18,18 +18,24 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import platform
 import re
 import shlex
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import libtorrent as lt
 
 from android_reactive_surface import (
     STORAGE_SELECTION_LABELS,
@@ -58,6 +64,9 @@ from magnet_metadata import magnet_uri
 
 GRANT_FOLDER = "JSTorrentCoreJourney"
 GRANT_PATH = f"/sdcard/Download/{GRANT_FOLDER}"
+IN_APP_MAGNET_FILE = "InAppMagnetFixture.bin"
+PICKED_TORRENT_FILE = "PickedTorrentFixture.bin"
+PICKED_TORRENT_META = "picked-fixture.torrent"
 SHOW_TITLE = "North Shore Stories"
 DETAIL_TABS = ("Details", "Status", "Files", "Trackers", "Peers", "Pieces")
 UI_TIMEOUT_SECONDS = 30
@@ -135,8 +144,23 @@ def activity_component(package: str) -> str:
 
 
 def fresh_ui(adb: Adb) -> ET.Element:
-    adb.shell("rm", "-f", "/sdcard/rstorrent-window.xml")
-    return dump_ui(adb)
+    last_error: Exception | None = None
+    for _ in range(6):
+        adb.shell("rm", "-f", "/sdcard/rstorrent-window.xml", check=False)
+        dumped = adb.shell("uiautomator", "dump", "/sdcard/rstorrent-window.xml", check=False)
+        if dumped.returncode == 0:
+            xml = adb.shell("cat", "/sdcard/rstorrent-window.xml", check=False)
+            if xml.returncode == 0 and "<hierarchy" in xml.stdout:
+                try:
+                    return ET.fromstring(xml.stdout)
+                except ET.ParseError as error:
+                    last_error = error
+            else:
+                last_error = ScenarioFailure(xml.stderr or xml.stdout)
+        else:
+            last_error = ScenarioFailure(dumped.stderr or dumped.stdout)
+        time.sleep(0.3)
+    raise ScenarioFailure(f"uiautomator dump failed after retries: {last_error}")
 
 
 def node_texts(root: ET.Element, package: str | None = None) -> list[str]:
@@ -223,6 +247,189 @@ def tap_label(
     node = find_clickable(root, label, package=package, exact=exact)
     assert node is not None
     tap_bounds(adb, node.attrib["bounds"])
+
+
+def long_press_bounds(adb: Adb, bounds: str, duration_ms: int = 800) -> None:
+    coords = [int(v) for v in re.findall(r"-?\d+", bounds)]
+    cx = (coords[0] + coords[2]) // 2
+    cy = (coords[1] + coords[3]) // 2
+    adb.shell("input", "swipe", str(cx), str(cy), str(cx), str(cy), str(duration_ms))
+
+
+def long_press_label(
+    adb: Adb,
+    label: str,
+    *,
+    package: str | None = None,
+    exact: bool = False,
+    timeout: float = UI_TIMEOUT_SECONDS,
+) -> None:
+    root = wait_for_ui(
+        adb,
+        f"long-pressable {label!r}",
+        lambda r: find_clickable(r, label, package=package, exact=exact) is not None,
+        timeout=timeout,
+    )
+    node = find_clickable(root, label, package=package, exact=exact)
+    assert node is not None
+    long_press_bounds(adb, node.attrib["bounds"])
+
+
+def resumed_activity(adb: Adb) -> str:
+    activities = adb.shell("dumpsys", "activity", "activities").stdout
+    for line in activities.splitlines():
+        if "mResumedActivity" in line or "topResumedActivity" in line:
+            return line.strip()
+    return ""
+
+
+class LocalHttpTracker:
+    """Minimal loopback HTTP/1.1 tracker returning one compact IPv4 peer."""
+
+    def __init__(self, peer_port: int) -> None:
+        compact_peer = socket.inet_aton("127.0.0.1") + struct.pack("!H", peer_port)
+        body = bytes(
+            lt.bencode(
+                {
+                    b"interval": 900,
+                    b"peers": compact_peer,
+                    b"tracker id": b"controlled",
+                }
+            )
+        )
+        self.requests: list[str] = []
+        tracker = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                tracker.requests.append(self.path)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = int(self.server.server_address[1])
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def create_single_file_fixture(
+    directory: Path,
+    filename: str,
+    size: int,
+    seed_byte: int,
+    *,
+    announce: str | None = None,
+) -> tuple[lt.torrent_info, str, str, bytes]:
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = bytes((i * 29 + seed_byte) % 256 for i in range(size))
+    expected_sha256 = hashlib.sha256(payload).hexdigest()
+    (directory / filename).write_bytes(payload)
+    piece_size = 16 * 1024
+    pieces = b"".join(
+        hashlib.sha1(payload[i : i + piece_size]).digest()
+        for i in range(0, len(payload), piece_size)
+    )
+    info = {
+        b"name": filename.encode(),
+        b"length": len(payload),
+        b"piece length": piece_size,
+        b"pieces": pieces,
+    }
+    metainfo: dict[bytes, object] = {b"info": info}
+    if announce is not None:
+        metainfo[b"announce"] = announce.encode()
+    torrent_bytes = bytes(lt.bencode(metainfo))
+    # Seed libtorrent without the tracker URL so only the Android app announces to it.
+    ti = lt.torrent_info(bytes(lt.bencode({b"info": info})))
+    infohash = hashlib.sha1(lt.bencode(info)).hexdigest()
+    return ti, infohash, expected_sha256, torrent_bytes
+
+
+def wait_for_file_sha256(adb: Adb, device_path: str, expected: str) -> None:
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
+    last_out = ""
+    while time.monotonic() < deadline:
+        res = adb.shell("sha256sum", shlex.quote(device_path), check=False)
+        if res.returncode == 0 and res.stdout.startswith(expected + " "):
+            return
+        last_out = f"rc={res.returncode} out={res.stdout.strip()!r}"
+        time.sleep(0.4)
+    raise ScenarioFailure(f"File {device_path} did not match SHA-256 {expected} ({last_out})")
+
+
+def pick_torrent_file_from_documentsui(adb: Adb, folder: str, filename: str) -> None:
+    """Pick <filename> from <folder> in Android DocumentsUI."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        root = fresh_ui(adb)
+        nodes = list(root.iter())
+        if not any("documentsui" in n.attrib.get("package", "").casefold() for n in nodes):
+            return
+        file_entry = next(
+            (
+                n
+                for n in nodes
+                if n.attrib.get("resource-id") == "android:id/title"
+                and n.attrib.get("text") == filename
+            ),
+            None,
+        )
+        if file_entry is not None:
+            tap_bounds(adb, file_entry.attrib["bounds"])
+            time.sleep(0.5)
+            continue
+        folder_entry = next(
+            (
+                n
+                for n in nodes
+                if n.attrib.get("resource-id") == "android:id/title"
+                and n.attrib.get("text") == folder
+            ),
+            None,
+        )
+        if folder_entry is not None:
+            tap_bounds(adb, folder_entry.attrib["bounds"])
+            time.sleep(0.4)
+            continue
+        # Navigate via Downloads (or external storage Download) if DocumentsUI opened in Recent.
+        download_dir = next(
+            (
+                n
+                for n in nodes
+                if n.attrib.get("resource-id") == "android:id/title"
+                and n.attrib.get("text") == "Download"
+            ),
+            None,
+        )
+        if download_dir is not None:
+            tap_bounds(adb, download_dir.attrib["bounds"])
+            time.sleep(0.4)
+            continue
+        downloads = click_labeled(nodes, {"Downloads"})
+        nav = click_labeled(nodes, {"Show roots"})
+        if downloads is not None:
+            tap_bounds(adb, downloads.attrib["bounds"])
+        elif nav is not None:
+            tap_bounds(adb, nav.attrib["bounds"])
+        time.sleep(0.35)
+    raise ScenarioFailure(f"DocumentsUI did not pick {folder}/{filename}")
 
 
 def display_size(adb: Adb) -> tuple[int, int]:
@@ -356,19 +563,31 @@ def dismiss_onboarding(adb: Adb, package: str) -> None:
     )
     if not contains_text(root, "Save and continue", package=package, exact=True):
         return
-    option = find_clickable(root, "Include usage statistics", package=package, exact=False)
-    if option is not None and any(child.attrib.get("checked") == "true" for child in option.iter()):
-        tap_bounds(adb, option.attrib["bounds"])
-        wait_for_ui(
-            adb,
-            "usage statistics unchecked",
-            lambda r: not any(
-                n.attrib.get("package") == package
-                and n.attrib.get("checkable") == "true"
-                and n.attrib.get("checked") == "true"
-                for n in r.iter()
-            ),
+    for _ in range(4):
+        root = fresh_ui(adb)
+        option = find_clickable(root, "Include usage statistics", package=package, exact=False)
+        still_checked = any(
+            n.attrib.get("package") == package
+            and n.attrib.get("checkable") == "true"
+            and n.attrib.get("checked") == "true"
+            for n in root.iter()
         )
+        if not still_checked:
+            break
+        if option is not None:
+            tap_bounds(adb, option.attrib["bounds"])
+        time.sleep(0.5)
+    wait_for_ui(
+        adb,
+        "usage statistics unchecked",
+        lambda r: not any(
+            n.attrib.get("package") == package
+            and n.attrib.get("checkable") == "true"
+            and n.attrib.get("checked") == "true"
+            for n in r.iter()
+        ),
+        timeout=10,
+    )
     tap_label(adb, "Save and continue", package=package)
     wait_for_ui(
         adb,
@@ -543,15 +762,40 @@ def run_journey(
     grant_saf_folder(adb, package, GRANT_FOLDER)
     capture_stage(adb, args.output, stages, "folder-granted", package)
 
-    # 2. Local libtorrent seeder (multi-file TV fixture) + external ACTION_VIEW magnet intake
+    # 2. Local libtorrent seeder (multi-file TV fixture + in-app magnet + .torrent picker)
     fixture = create_media_fixture(work)
     session = create_session()
-    seed = None
+    tracker: LocalHttpTracker | None = None
+    seeds: list = []
     port = None
+    tracker_port = None
     try:
         port = wait_for_listener(session, [])
-        seed = add_seed(session, fixture.torrent_info, fixture.seed_directory, [])
+        tracker = LocalHttpTracker(port)
+        tracker_port = tracker.port
+        seeds.append(add_seed(session, fixture.torrent_info, fixture.seed_directory, []))
+
+        in_app_dir = work / "in-app-seed"
+        in_app_ti, in_app_hash, in_app_sha256, _ = create_single_file_fixture(
+            in_app_dir, IN_APP_MAGNET_FILE, 64 * 1024, seed_byte=11
+        )
+        seeds.append(add_seed(session, in_app_ti, in_app_dir, []))
+
+        picked_dir = work / "picked-seed"
+        picked_ti, _, picked_sha256, picked_bytes = create_single_file_fixture(
+            picked_dir,
+            PICKED_TORRENT_FILE,
+            64 * 1024,
+            seed_byte=47,
+            announce=f"http://127.0.0.1:{tracker_port}/announce",
+        )
+        seeds.append(add_seed(session, picked_ti, picked_dir, []))
+        local_picked_meta = work / PICKED_TORRENT_META
+        local_picked_meta.write_bytes(picked_bytes)
+        adb.run("push", str(local_picked_meta), f"{GRANT_PATH}/{PICKED_TORRENT_META}", timeout=30)
+
         adb.run("reverse", f"tcp:{port}", f"tcp:{port}")
+        adb.run("reverse", f"tcp:{tracker_port}", f"tcp:{tracker_port}")
         uri = magnet_uri(fixture.info_hash, f"127.0.0.1:{port}")
         report["infoHash"] = fixture.info_hash
 
@@ -671,7 +915,125 @@ def run_journey(
             lambda r: contains_text(r, "TV shows", package=package, exact=True),
         )
         tap_label(adb, "All media", package=package)
+        wait_for_ui(
+            adb,
+            "Library Play button",
+            lambda r: find_clickable(r, "Play", package=package, exact=True) is not None,
+        )
+        tap_label(adb, "Play", package=package)
+        player_deadline = time.monotonic() + UI_TIMEOUT_SECONDS
+        while "PlayerActivity" not in resumed_activity(adb):
+            if time.monotonic() > player_deadline:
+                raise ScenarioFailure(f"Play did not launch PlayerActivity: {resumed_activity(adb)}")
+            time.sleep(0.25)
+        time.sleep(1.2)
+        capture_stage(adb, args.output, stages, "library-player", package)
+        adb.shell("input", "keyevent", "KEYCODE_BACK")
+        wait_for_ui(
+            adb,
+            "returned to Library from PlayerActivity",
+            lambda r: contains_text(r, "All media", package=package) and find_clickable(r, "Torrents", package=package) is not None,
+        )
         tap_label(adb, "Torrents", package=package)
+
+        # 5b. In-app Add magnet paste dialog (Download all)
+        in_app_uri = magnet_uri(in_app_hash, f"127.0.0.1:{port}")
+        tap_label(adb, "Add torrent", package=package)
+        wait_for_ui(
+            adb,
+            "in-app Add torrent dialog",
+            lambda r: contains_text(r, "Magnet link", package=package) and find_clickable(r, "Browse .torrent files", package=package) is not None,
+        )
+        # Focus the Magnet link EditText and enter the local magnet URI.
+        add_root = fresh_ui(adb)
+        edit_box = next(
+            (n for n in add_root.iter() if n.attrib.get("package") == package and n.attrib.get("class") == "android.widget.EditText"),
+            None,
+        )
+        if edit_box is None:
+            raise ScenarioFailure("Add torrent dialog has no EditText for Magnet link")
+        tap_bounds(adb, edit_box.attrib["bounds"])
+        time.sleep(0.25)
+        adb.shell("input", "text", shlex.quote(in_app_uri))
+        time.sleep(0.3)
+        adb.shell("input", "keyevent", "KEYCODE_ESCAPE")
+        wait_for_ui(
+            adb,
+            "enabled Download all button",
+            lambda r: find_clickable(r, "Download all", package=package, exact=True) is not None,
+        )
+        capture_stage(adb, args.output, stages, "in-app-add-magnet", package)
+        tap_label(adb, "Download all", package=package)
+        wait_for_file_sha256(adb, f"{GRANT_PATH}/{IN_APP_MAGNET_FILE}", in_app_sha256)
+        report["inAppMagnetVerified"] = True
+
+        # 5c. In-app .torrent file picker via DocumentsUI + local HTTP tracker
+        tap_label(adb, "Add torrent", package=package)
+        tap_label(adb, "Browse .torrent files", package=package)
+        pick_torrent_file_from_documentsui(adb, GRANT_FOLDER, PICKED_TORRENT_META)
+        # With default showFileSelection=true, confirm Download if the sheet opens.
+        pick_deadline = time.monotonic() + 12
+        while time.monotonic() < pick_deadline:
+            root = fresh_ui(adb)
+            dl_btn = find_clickable(root, "Download", package=package, exact=True)
+            if dl_btn is not None:
+                capture_stage(adb, args.output, stages, "picked-torrent-selection", package)
+                tap_bounds(adb, dl_btn.attrib["bounds"])
+                break
+            if contains_text(root, PICKED_TORRENT_FILE, package=package):
+                break
+            time.sleep(0.3)
+        wait_for_file_sha256(adb, f"{GRANT_PATH}/{PICKED_TORRENT_FILE}", picked_sha256)
+        report["pickedTorrentVerified"] = True
+        report["trackerRequests"] = len(tracker.requests)
+        capture_stage(adb, args.output, stages, "three-torrents-complete", package)
+
+        # 5d. Multi-torrent selection -> batch Archive -> Archived tab -> batch Restore
+        long_press_label(adb, IN_APP_MAGNET_FILE, package=package, exact=False)
+        wait_for_ui(
+            adb,
+            "selection bar with Archive",
+            lambda r: find_clickable(r, "Archive", package=package, exact=True) is not None,
+        )
+        tap_label(adb, PICKED_TORRENT_FILE, package=package, exact=False)
+        capture_stage(adb, args.output, stages, "multi-select-active", package)
+        tap_label(adb, "Archive", package=package)
+        wait_for_ui(
+            adb,
+            "archived torrents hidden from All",
+            lambda r: (
+                not contains_text(r, IN_APP_MAGNET_FILE, package=package)
+                and not contains_text(r, PICKED_TORRENT_FILE, package=package)
+            ),
+        )
+        tap_label(adb, "Archived", package=package)
+        wait_for_ui(
+            adb,
+            "archived torrents visible in Archived tab",
+            lambda r: (
+                contains_text(r, IN_APP_MAGNET_FILE, package=package)
+                and contains_text(r, PICKED_TORRENT_FILE, package=package)
+            ),
+        )
+        capture_stage(adb, args.output, stages, "archived-tab", package)
+        long_press_label(adb, IN_APP_MAGNET_FILE, package=package, exact=False)
+        wait_for_ui(
+            adb,
+            "Archived selection bar with Select all and Restore",
+            lambda r: find_clickable(r, "Select all", package=package, exact=True) is not None,
+        )
+        tap_label(adb, "Select all", package=package)
+        tap_label(adb, "Restore", package=package)
+        tap_label(adb, "All", package=package)
+        wait_for_ui(
+            adb,
+            "restored torrents back in All tab",
+            lambda r: (
+                contains_text(r, IN_APP_MAGNET_FILE, package=package)
+                and contains_text(r, PICKED_TORRENT_FILE, package=package)
+            ),
+        )
+        report["multiSelectArchiveRestore"] = True
 
         # Speed screen + range switching
         tap_label(adb, "More options", package=package)
@@ -742,13 +1104,21 @@ def run_journey(
             report["mode"] = "profile-capture"
             return
 
-        # 6. Close host seeder, force-stop app, relaunch & verify durable resume + SHA-256
-        session.remove_torrent(seed)
-        seed = None
+        # 6. Close host seeder & tracker, force-stop app, relaunch & verify durable resume + SHA-256
+        for handle in seeds:
+            session.remove_torrent(handle)
+        seeds.clear()
         session = None
         gc.collect()
+        if tracker is not None:
+            report.setdefault("trackerRequests", len(tracker.requests))
+            tracker.close()
+            tracker = None
         adb.run("reverse", "--remove", f"tcp:{port}", check=False)
         port = None
+        if tracker_port is not None:
+            adb.run("reverse", "--remove", f"tcp:{tracker_port}", check=False)
+            tracker_port = None
 
         adb.shell("am", "force-stop", package)
         restarted = adb.shell("am", "start", "-W", "-n", activity, timeout=30)
@@ -818,13 +1188,19 @@ def run_journey(
         report["mode"] = "full-e2e"
     finally:
         if session is not None:
-            if seed is not None:
-                session.remove_torrent(seed)
-            seed = None
+            for handle in seeds:
+                session.remove_torrent(handle)
+            seeds.clear()
             session = None
             gc.collect()
+        if tracker is not None:
+            report.setdefault("trackerRequests", len(tracker.requests))
+            tracker.close()
+            tracker = None
         if port is not None:
             adb.run("reverse", "--remove", f"tcp:{port}", check=False)
+        if tracker_port is not None:
+            adb.run("reverse", "--remove", f"tcp:{tracker_port}", check=False)
         if not args.profile_capture_mode:
             adb.shell("rm", "-rf", GRANT_PATH, check=False)
 

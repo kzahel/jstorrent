@@ -569,7 +569,7 @@ jobs:
   android:
     name: Android dual ABI, lint, tests, and owned runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 70
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -669,6 +669,46 @@ jobs:
         with:
           name: android-runtime-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/verification/android-runtime.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Build R8-minified Android benchmark APK
+        working-directory: clients/android
+        run: ./gradlew :app:assembleBenchmark
+
+      - name: Verify minified benchmark notices and ART baseline profile
+        run: |
+          python3 scripts/inspect-android-notices.py \
+            --archive clients/android/app/build/outputs/apk/benchmark/app-benchmark.apk \
+            --variant benchmark \
+            --output artifacts/verification/android-benchmark-notices.json
+          python3 -c '
+          import zipfile
+          with zipfile.ZipFile("clients/android/app/build/outputs/apk/benchmark/app-benchmark.apk") as archive:
+              prof = archive.read("assets/dexopt/baseline.prof")
+              profm = archive.read("assets/dexopt/baseline.profm")
+              assert prof.startswith(b"pro\x00") and len(prof) > 100, (len(prof), prof[:4])
+              assert profm.startswith(b"prm\x00") and len(profm) > 16, (len(profm), profm[:4])
+          '
+
+      - name: Run owned API 35 minified-APK core user journey E2E
+        timeout-minutes: 15
+        run: >-
+          uv run --project tests/interop --locked
+          python tests/interop/android_core_journey_e2e.py
+          --fresh-avd --package org.rstorrent.benchmark
+          --output artifacts/verification/android-minified-e2e
+
+      - name: Retain bounded minified-APK E2E evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: android-minified-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/verification/android-benchmark-notices.json
+            artifacts/verification/android-minified-e2e/report.json
+            artifacts/verification/android-minified-e2e/failure*.png
+            artifacts/verification/android-minified-e2e/logcat.txt
           if-no-files-found: ignore
           retention-days: 7
 

@@ -343,7 +343,7 @@ try:
             rules = source_rules(dump_file.read_text(encoding="utf-8"))
     finally:
         try:
-            adb("shell", "rm", "-rf", "/sdcard/Download/JSTorrentCoreJourney")
+            adb("shell", "rm", "-rf", "/sdcard/Download/JSTorrentCoreJourney", "/sdcard/Download/JSTorrentCoreJourneyInput")
         except subprocess.SubprocessError:
             pass
         try:
