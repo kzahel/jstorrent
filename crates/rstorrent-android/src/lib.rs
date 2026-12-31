@@ -27,8 +27,8 @@ use rstorrent_protocol::identity::V1InfoHash;
 use rstorrent_protocol::metainfo::{BEP9_METAINFO_LIMITS, Metainfo};
 use rstorrent_session::{
     AddTorrentBytesRequest, ApplicationConfig, ApplicationNetworkPrerequisite, ApplicationService,
-    ConfiguredStorageRoot, LegacyAndroidRootBinding, MAX_STORAGE_ROOTS, MediaUrlResponse,
-    NetworkPrerequisiteHandle, PathRootStartupPolicy, PlatformRemovalPlan,
+    ApplicationSubscriptions, ConfiguredStorageRoot, LegacyAndroidRootBinding, MAX_STORAGE_ROOTS,
+    MediaUrlResponse, NetworkPrerequisiteHandle, PathRootStartupPolicy, PlatformRemovalPlan,
     ProductFeedbackEnvironment, ProductFeedbackPreview, ProductIdentity, ProductStateOwner,
     ProductSummary, RequestEnvelope, ResponseEnvelope, SessionStore, StorageRootSnapshot,
     StorageSettingsSnapshot, SubscriptionSpec, ViewSubscription, ViewUpdate,
@@ -273,6 +273,7 @@ impl AndroidClientError {
 #[derive(Debug, uniffi::Object)]
 pub struct AndroidApplicationClient {
     service: Arc<AsyncMutex<ApplicationService>>,
+    subscriptions: ApplicationSubscriptions,
     product_state: ProductStateOwner,
     product_version: String,
     network_prerequisite: NetworkPrerequisiteHandle,
@@ -338,12 +339,14 @@ impl AndroidApplicationClient {
             .await
             .map_err(|error| AndroidClientError::message(error.to_string()))?;
         let network_prerequisite = service.network_prerequisite_handle();
+        let subscriptions = service.subscription_handle();
         let service = Arc::new(AsyncMutex::new(service));
         ApplicationService::ensure_maintenance_owner(&service).await;
         let companion_pairings = CompanionPairingOwner::open(&companion_database)
             .map_err(|error| AndroidClientError::message(error.to_string()))?;
         Ok(Arc::new(Self {
             service,
+            subscriptions,
             product_state,
             product_version,
             network_prerequisite,
@@ -574,11 +577,13 @@ impl AndroidApplicationClient {
     ) -> Result<Arc<AndroidViewSubscription>, AndroidClientError> {
         self.ensure_running()?;
         let subscription = self
-            .service
-            .lock()
-            .await
+            .subscriptions
             .subscribe(spec)
             .map_err(|error| AndroidClientError::message(error.to_string()))?;
+        if let Err(error) = self.ensure_running() {
+            subscription.close();
+            return Err(error);
+        }
         Ok(Arc::new(AndroidViewSubscription { subscription }))
     }
 
@@ -1037,7 +1042,10 @@ impl AndroidApplicationClient {
     }
 
     pub async fn shutdown(&self) -> Result<(), AndroidClientError> {
-        if self.shutdown.swap(true, Ordering::AcqRel) {
+        let already_shutting_down = self.shutdown.swap(true, Ordering::AcqRel);
+        // Close view admission before teardown can wait on an in-flight command.
+        self.subscriptions.close();
+        if already_shutting_down {
             return Ok(());
         }
         let companion_result = self.stop_companion_inner().await;
@@ -2431,6 +2439,93 @@ mod tests {
             "rstorrent-android-{label}-{}-{sequence}",
             std::process::id()
         ))
+    }
+
+    #[tokio::test]
+    async fn subscribe_bypasses_busy_service_and_retires_at_shutdown_admission() {
+        use std::future::ready;
+
+        let root = test_path("application-subscription-admission");
+        let content = root.join("content");
+        fs::create_dir_all(&content).expect("create content root");
+        let client = AndroidApplicationClient::open(AndroidApplicationConfig {
+            product_data_root: root.join("product").display().to_string(),
+            product_version: "0.1-test".to_owned(),
+            profile_root: root.join("profile").display().to_string(),
+            profile_id: "test".to_owned(),
+            storage_root: content.display().to_string(),
+            platform_storage: false,
+            platform_storage_roots: Vec::new(),
+            network_policy: AndroidNetworkPolicy::Offline,
+            initial_network_prerequisite: AndroidApplicationNetworkPrerequisite::Allowed,
+            peer_connect_timeout_seconds: 15,
+            peer_io_timeout_seconds: 60,
+            application_id: "org.rstorrent.test".to_owned(),
+        })
+        .await
+        .expect("open product application");
+        let (locked, acquired) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let service = client.service.clone();
+        let busy = tokio::spawn(async move {
+            let _service = service.lock().await;
+            locked.send(()).expect("signal service lock acquired");
+            released.await.expect("release service lock");
+        });
+        acquired.await.expect("wait for service lock");
+
+        let spec = SubscriptionSpec {
+            selector: rstorrent_session::ViewSelector::TorrentList,
+            projection: rstorrent_session::ViewProjection::Summary,
+            delivery: rstorrent_session::DeliveryPolicy {
+                min_interval_millis: 0,
+                max_queue_bytes: 64 * 1024,
+            },
+            diagnostics: None,
+            catalog_page: None,
+        };
+        let subscription = tokio::select! {
+            biased;
+            result = client.subscribe(spec.clone()) => result.expect("subscribe with busy service"),
+            () = ready(()) => panic!("subscribe suspended behind the service lock"),
+        };
+        let queued = client.subscribe(spec.clone()).await.expect("second stream");
+        assert!(matches!(
+            subscription.next_update().await.expect("snapshot").payload,
+            rstorrent_session::ViewUpdatePayload::Snapshot { .. }
+        ));
+
+        {
+            let pending = subscription.next_update();
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                update = &mut pending => panic!("unexpected update: {update:?}"),
+                () = ready(()) => {},
+            }
+            let shutdown = client.shutdown();
+            tokio::pin!(shutdown);
+            tokio::select! {
+                biased;
+                result = &mut shutdown => panic!("shutdown bypassed busy service: {result:?}"),
+                () = ready(()) => {},
+            }
+            assert!(client.subscribe(spec.clone()).await.is_err());
+            tokio::select! {
+                biased;
+                update = &mut pending => assert_eq!(update, None),
+                () = ready(()) => panic!("shutdown left the update pending"),
+            }
+            assert_eq!(queued.next_update().await, None);
+            assert!(subscription.resync().is_err());
+
+            release.send(()).expect("allow service shutdown");
+            busy.await.expect("join in-flight command");
+            shutdown.await.expect("finish shutdown");
+        }
+        assert!(client.subscribe(spec).await.is_err());
+        drop(client);
+        fs::remove_dir_all(root).expect("remove product fixture");
     }
 
     fn config(metainfo_path: String, output_path: String, peer_port: u16) -> EngineConfig {

@@ -81,6 +81,7 @@ pub(crate) struct HubState {
     speed: Arc<Mutex<SessionRateHistory>>,
     diagnostics: DiagnosticStore,
     subscribers: BTreeMap<u64, Weak<SubscriberInner>>,
+    subscriptions_closed: bool,
     next_stream_id: u64,
     pub(crate) view_sets: BTreeMap<String, Arc<ViewSetInner>>,
     pub(crate) view_set_lease: Duration,
@@ -164,6 +165,7 @@ impl ViewHub {
                 speed,
                 diagnostics: DiagnosticStore::default(),
                 subscribers: BTreeMap::new(),
+                subscriptions_closed: false,
                 next_stream_id: 1,
                 view_sets: BTreeMap::new(),
                 view_set_lease,
@@ -186,6 +188,9 @@ impl ViewHub {
             .inner
             .lock()
             .map_err(|_| SubscriptionError::Internal("view hub lock is poisoned".to_owned()))?;
+        if hub.subscriptions_closed {
+            return Err(SubscriptionError::Closed);
+        }
         let stream_id = hub.next_stream_id;
         hub.next_stream_id = hub
             .next_stream_id
@@ -218,6 +223,40 @@ impl ViewHub {
             inner,
             hub: Arc::downgrade(&self.inner),
         })
+    }
+
+    /// Permanently closes direct subscription admission and retires active streams.
+    pub fn close_all_subscriptions(&self) {
+        let mut hub = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hub.subscriptions_closed = true;
+        for subscriber in std::mem::take(&mut hub.subscribers)
+            .into_values()
+            .filter_map(|subscriber| subscriber.upgrade())
+        {
+            subscriber.close(true);
+        }
+        self.speed_interest.notify_one();
+    }
+
+    pub(crate) fn close_subscription_admission(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .subscriptions_closed = true;
+    }
+
+    /// Ends direct delivery after pending updates, including terminal state.
+    pub(crate) fn finish_subscriptions(&self) {
+        let hub = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for subscriber in hub.subscribers.values().filter_map(Weak::upgrade) {
+            subscriber.close(false);
+        }
     }
 
     pub(crate) fn speed_tick_interval(&self) -> Option<Duration> {
@@ -1752,6 +1791,12 @@ impl HubState {
         let revision = self.revision;
         self.retain_live_view_sets();
         let current = &self.torrents;
+        let changed_storage = previous_storage
+            .filter(|storage| *storage != &self.storage)
+            .map(|_| &self.storage);
+        let changed_client_settings = previous_client_settings
+            .filter(|settings| *settings != &self.client_settings)
+            .map(|_| &self.client_settings);
         self.subscribers.retain(|_, weak| weak.strong_count() != 0);
         let subscribers = self
             .subscribers
@@ -1767,10 +1812,8 @@ impl HubState {
                 &subscriber.spec,
                 previous,
                 current,
-                previous_storage.filter(|storage| *storage != &self.storage),
-                &self.storage,
-                previous_client_settings.filter(|settings| *settings != &self.client_settings),
-                &self.client_settings,
+                changed_storage,
+                changed_client_settings,
             );
             if let Some(patch) = patch {
                 subscriber.enqueue_patch(revision, patch)?;
@@ -1792,10 +1835,8 @@ impl HubState {
                     &subscription,
                     previous,
                     current,
-                    previous_storage.filter(|storage| *storage != &self.storage),
-                    &self.storage,
-                    previous_client_settings.filter(|settings| *settings != &self.client_settings),
-                    &self.client_settings,
+                    changed_storage,
+                    changed_client_settings,
                 ) {
                     view_set.enqueue_patch(spec.view_id(), patch, revision)?;
                 }
@@ -1965,7 +2006,7 @@ impl HubState {
                 selector_torrent_id(&subscriber.spec.selector),
                 &event,
             ) {
-                subscriber.enqueue_diagnostic_patch(
+                subscriber.enqueue_patch(
                     revision,
                     ViewPatch::Diagnostics {
                         events: vec![event.clone()],
@@ -2212,6 +2253,9 @@ impl ViewSubscription {
         let hub = hub
             .lock()
             .map_err(|_| SubscriptionError::Internal("view hub lock is poisoned".to_owned()))?;
+        if hub.subscriptions_closed {
+            return Err(SubscriptionError::Closed);
+        }
         self.inner
             .replace_with_snapshot(hub.revision, hub.snapshot_for(&self.inner.spec))
     }
@@ -2230,12 +2274,7 @@ impl ViewSubscription {
     }
 
     pub fn close(&self) {
-        if let Ok(mut queue) = self.inner.queue.lock() {
-            queue.closed = true;
-            queue.entries.clear();
-            queue.queued_bytes = 0;
-        }
-        self.inner.notify.notify_one();
+        self.inner.close(true);
     }
 }
 

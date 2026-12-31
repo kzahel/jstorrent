@@ -613,6 +613,25 @@ async fn clear_app_data_reopens_empty_profile_and_preserves_external_files() {
     service
         .install_path_storage_root(&payload)
         .expect("register selected root");
+    let subscriptions = service.subscription_handle();
+    let spec = SubscriptionSpec {
+        selector: ViewSelector::TorrentList,
+        projection: ViewProjection::Summary,
+        delivery: DeliveryPolicy {
+            min_interval_millis: 0,
+            max_queue_bytes: 64 * 1024,
+        },
+        diagnostics: None,
+        catalog_page: None,
+    };
+    let original = subscriptions
+        .subscribe(spec.clone())
+        .expect("original stream");
+    let original_epoch = original
+        .next_update()
+        .await
+        .expect("original snapshot")
+        .epoch;
     let profile_root = root.join("profile");
     let private_sentinel = profile_root.join("unrelated-private.txt");
     fs::write(&private_sentinel, b"keep").expect("write private sentinel");
@@ -641,7 +660,17 @@ async fn clear_app_data_reopens_empty_profile_and_preserves_external_files() {
     assert_eq!(service.revision().unwrap(), 0);
     assert_eq!(fs::read(&external_file).unwrap(), b"keep");
     assert_eq!(fs::read(&private_sentinel).unwrap(), b"keep");
+    assert_eq!(original.next_update().await, None);
+    let fresh = subscriptions.subscribe(spec.clone()).expect("fresh stream");
+    let fresh_snapshot = fresh.next_update().await.expect("fresh snapshot");
+    assert_ne!(fresh_snapshot.epoch, original_epoch);
+    assert_eq!(fresh_snapshot.revision, "0");
     service.shutdown().await.expect("shutdown cleared service");
+    assert_eq!(fresh.next_update().await, None);
+    assert!(matches!(
+        subscriptions.subscribe(spec),
+        Err(crate::SubscriptionError::Closed)
+    ));
     drop(service);
     let mut reopened = ApplicationService::open(configuration)
         .await

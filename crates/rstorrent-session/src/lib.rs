@@ -52,9 +52,9 @@ mod views;
 
 pub use application::{
     ApplicationConfig, ApplicationError, ApplicationPersistence, ApplicationService,
-    CompletedMediaCapability, PathRootStartupPolicy, PlatformFilePlan, PlatformRemovalPath,
-    PlatformRemovalPlan, PlatformStorageDetach, ProductIdentity, application_error_response,
-    source_build_id,
+    ApplicationSubscriptions, CompletedMediaCapability, PathRootStartupPolicy, PlatformFilePlan,
+    PlatformRemovalPath, PlatformRemovalPlan, PlatformStorageDetach, ProductIdentity,
+    application_error_response, source_build_id,
 };
 pub use application_connection::{
     AcknowledgedViewStream, AcknowledgedViewStreamError, ApplicationCall, ApplicationCallError,
