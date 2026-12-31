@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -32,39 +33,22 @@ import org.rstorrent.session.uniffi.ViewUpdate
 /** Rows in one file catalog page. Rows are in file-index order, padding included. */
 internal const val FILE_CATALOG_PAGE_ROWS = 1_024U
 
-/** Keeps UI request order across the service's asynchronous startup dispatch. */
-internal class LatestPresentationRequest(
-    private val dispatch: ((AndroidPresentationRepository) -> Unit) -> Unit,
-) {
-    private val ownership = Any()
-    private var latestRequest = 0L
+/** 4 MiB, the contract ceiling; a full page of any large view fits within it. */
+private const val LARGE_VIEW_QUEUE_BYTES = 4_194_304U
 
-    fun submit(action: (AndroidPresentationRepository) -> Unit) {
-        // Reserve order before dispatch or readiness waits can reorder callers.
-        val request = synchronized(ownership) { ++latestRequest }
-        dispatch { repository ->
-            synchronized(ownership) {
-                if (request == latestRequest) action(repository)
-            }
-        }
-    }
-}
+/** 512 KiB, for views whose size does not grow with torrents, peers, files or pieces. */
+private const val SMALL_VIEW_QUEUE_BYTES = 524_288U
 
-internal class PendingSelectionPresentation(
-    dispatch: ((AndroidPresentationRepository) -> Unit) -> Unit,
-) {
-    private val latest = LatestPresentationRequest(dispatch)
+/** Library pages kept so returning to one shows it while its lease refreshes. */
+private const val MAX_RETAINED_LIBRARY_PAGES = 4
 
-    fun present(torrentId: String, offset: UInt) {
-        latest.submit { it.presentPendingFileSelection(torrentId, offset) }
-    }
-
-    fun clear() {
-        latest.submit(AndroidPresentationRepository::clearPendingFileSelection)
-    }
-}
-
-/** Owns the bounded set of subscriptions that feed the Android product surface. */
+/**
+ * Owns the bounded set of subscriptions that feed the Android product surface.
+ *
+ * Each [Slot] is independent: a slow acquisition or teardown delays only later
+ * requests for the same slot. A request takes its epoch in the caller, and the
+ * latest epoch of a slot decides which lease survives.
+ */
 internal class AndroidPresentationRepository(
     private val scope: CoroutineScope,
     private val state: MutableStateFlow<ProductState>,
@@ -73,89 +57,117 @@ internal class AndroidPresentationRepository(
     private val onTorrentListUpdate: (ViewUpdate, ProductState) -> Unit = { _, _ -> },
     private val onTorrentListReset: () -> Unit = {},
     private val onError: (Throwable) -> Unit,
+    /** Debug evidence reads diagnostics from the log without opening Logs. */
+    private val diagnosticsAlwaysActive: Boolean = BuildConfig.DEBUG,
 ) {
-    private val ownership = Mutex()
-    private var closed = false
-    private lateinit var client: AndroidApplicationClient
-    private var list: OwnedSubscription? = null
-    // Session rates feed the library status line and the Speed screen, so
-    // they live as long as the list instead of with the Speed screen.
-    private var rates: OwnedSubscription? = null
-    private val detail = mutableListOf<OwnedSubscription>()
-    private var pendingSelection: OwnedSubscription? = null
-    private var pendingSelectionTorrent: String? = null
-    private val global = mutableListOf<OwnedSubscription>()
-    private var library: OwnedSubscription? = null
-    private var diagnostics: OwnedSubscription? = null
-    private var selectedTorrent: String? = null
-    private var diagnosticProfile = DiagnosticProfile.NORMAL
-    private var diagnosticSeverity = DiagnosticSeverity.INFO
-    private var diagnosticCategories: List<DiagnosticCategory> = emptyList()
-    private var diagnosticTorrentOnly = false
-    private val detailRequest = AtomicLong()
-    private val pendingSelectionRequest = AtomicLong()
-    private val globalRequest = AtomicLong()
-    private val libraryRequest = AtomicLong()
-    private val diagnosticRequest = AtomicLong()
+    /** One screen area's leases. [leases] is touched only while holding [transition]. */
+    private class Slot {
+        val transition = Mutex()
+        val epoch = AtomicLong()
+        val leases = mutableListOf<OwnedSubscription>()
 
-    suspend fun start(client: AndroidApplicationClient) {
-        ownership.withLock {
-            check(!closed) { "presentation repository is closed" }
-            this.client = client
-            list =
-                subscribe(
-                    SubscriptionSpec(
-                        ViewSelector.TorrentList,
-                        ViewProjection.SUMMARY,
-                        DeliveryPolicy(250U, 256U * 1024U),
-                        null,
-                        null,
-                    ),
-                    driveSaf = true,
-                )
-            rates = subscribe(currentRatesSpec(), false)
-            replaceDiagnostics()
+        suspend fun release() {
+            leases.forEach(OwnedSubscription::stop)
+            leases.forEach { it.job.join() }
+            leases.clear()
         }
     }
 
-    fun selectTorrent(torrentId: String) {
-        launchPresentation {
-            if (selectedTorrent == torrentId) return@launchPresentation
-            selectedTorrent = torrentId
-            state.update { it.copy(selectedTorrent = torrentId) }
-            if (diagnosticTorrentOnly) replaceDiagnostics()
+    // Guards request admission, closure and the desired values below. Never
+    // held across suspension.
+    private val admission = Any()
+    @Volatile private var closed = false
+    @Volatile private lateinit var client: AndroidApplicationClient
+
+    // The torrent list, and the session rates that feed the library status
+    // line and the Speed screen, live as long as the repository.
+    private val core = Slot()
+    private val detail = Slot()
+    private val pendingSelection = Slot()
+    private val global = Slot()
+    private val library = Slot()
+    private val diagnostics = Slot()
+    private val slots = listOf(core, detail, pendingSelection, global, library, diagnostics)
+
+    private var selectedTorrent: String? = null
+    private var diagnosticFilter =
+        DiagnosticFilter(DiagnosticProfile.NORMAL, DiagnosticSeverity.INFO, emptyList())
+    private var diagnosticTorrentOnly = false
+    private var diagnosticsActive = false
+
+    /** The torrent the latest detail request presents. */
+    @Volatile private var detailTorrent: String? = null
+
+    /** The screen instance behind [detailTorrent], when it named itself. */
+    private var detailOwner: Any? = null
+
+    /** The torrent whose `files` entry belongs to a detail lease. */
+    @Volatile private var detailFilesTorrent: String? = null
+
+    /**
+     * Least recently used first. The library transition touches it only while
+     * no library collector runs, and a failing collector only before it ends,
+     * so launch and join order every access.
+     */
+    private val libraryPages = LinkedHashMap<LibraryMediaRequest, LibraryMediaViewState>()
+
+    suspend fun start(client: AndroidApplicationClient) {
+        val epoch =
+            synchronized(admission) {
+                check(!closed) { "presentation repository is closed" }
+                this.client = client
+                core.epoch.incrementAndGet()
+            }
+        core.transition.withLock {
+            acquire(core, epoch, listOf(torrentListSpec()), driveSaf = true)
+            acquire(core, epoch, listOf(currentRatesSpec()))
         }
+        val diagnosticEpoch = synchronized(admission) { diagnostics.epoch.incrementAndGet() }
+        diagnostics.transition.withLock { applyDiagnostics(diagnosticEpoch) }
+    }
+
+    fun selectTorrent(torrentId: String) {
+        val changed =
+            synchronized(admission) {
+                if (closed || stopped.get()) return
+                select(torrentId)
+            }
+        if (changed) requestDiagnostics()
     }
 
     fun presentTorrent(
         torrentId: String,
         presentation: TorrentPresentation,
+        ownerToken: Any? = null,
     ) {
-        val request = detailRequest.incrementAndGet()
-        launchPresentation {
-            if (request != detailRequest.get()) return@launchPresentation
-            selectedTorrent = torrentId
-            closeAll(detail)
-            state.update {
-                it.copy(
-                    selectedTorrent = torrentId,
-                    files = it.files.filterKeys { id -> id == torrentId },
-                    trackers = it.trackers.filterKeys { id -> id == torrentId },
-                    peers = it.peers.filterKeys { id -> id == torrentId },
-                    swarms = it.swarms.filterKeys { id -> id == torrentId },
-                )
-            }
-            acquireGroup(detail, torrentSpecs(torrentId, presentation))
-            if (diagnosticTorrentOnly) replaceDiagnostics()
-        }
+        presentDetail(torrentId, ownerToken, torrentSpecs(torrentId, presentation))
     }
 
-    fun clearTorrent(torrentId: String) {
-        val request = detailRequest.incrementAndGet()
-        launchPresentation {
-            if (request != detailRequest.get()) return@launchPresentation
-            if (selectedTorrent != torrentId) return@launchPresentation
-            closeAll(detail)
+    /**
+     * Releases the detail lease only while it still belongs to [torrentId],
+     * and to [ownerToken] when given. The token tells two screens of one
+     * torrent apart; without it any presenter of the torrent matches.
+     */
+    fun clearTorrent(
+        torrentId: String,
+        ownerToken: Any? = null,
+    ) {
+        request(
+            detail,
+            admit = {
+                // A screen leaves after its replacement has already presented.
+                val owned =
+                    detailTorrent == torrentId && (ownerToken == null || ownerToken == detailOwner)
+                if (owned) {
+                    detailTorrent = null
+                    detailOwner = null
+                }
+                owned
+            },
+        ) {
+            detail.release()
+            detailFilesTorrent = null
+            state.update { it.withPendingSelectionMirror() }
         }
     }
 
@@ -163,69 +175,73 @@ internal class AndroidPresentationRepository(
         torrentId: String,
         presentation: TorrentPresentation,
         offset: UInt,
+        ownerToken: Any? = null,
     ) {
         require(
             presentation == TorrentPresentation.FILES ||
                 presentation == TorrentPresentation.TRACKERS,
         ) { "only paged catalog presentations accept an offset" }
-        val request = detailRequest.incrementAndGet()
-        launchPresentation {
-            if (request != detailRequest.get()) return@launchPresentation
-            selectedTorrent = torrentId
-            closeAll(detail)
-            val projection =
-                if (presentation == TorrentPresentation.FILES) {
-                    ViewProjection.FILES
-                } else {
-                    ViewProjection.TRACKERS
-                }
-            detail += subscribe(catalogSpec(torrentId, projection, offset), false)
+        val projection =
+            if (presentation == TorrentPresentation.FILES) {
+                ViewProjection.FILES
+            } else {
+                ViewProjection.TRACKERS
+            }
+        presentDetail(torrentId, ownerToken, listOf(catalogSpec(torrentId, projection, offset)))
+    }
+
+    private fun presentDetail(
+        torrentId: String,
+        ownerToken: Any?,
+        specs: List<SubscriptionSpec>,
+    ) {
+        var selectionChanged = false
+        request(
+            detail,
+            admit = {
+                detailTorrent = torrentId
+                detailOwner = ownerToken
+                selectionChanged = select(torrentId)
+                true
+            },
+        ) { epoch ->
+            detail.release()
+            detailFilesTorrent =
+                torrentId.takeIf { specs.any { it.projection == ViewProjection.FILES } }
+            state.update { it.retainingDetail(torrentId).withPendingSelectionMirror() }
+            acquire(detail, epoch, specs)
         }
+        if (selectionChanged) requestDiagnostics()
     }
 
     fun presentPendingFileSelection(
         torrentId: String,
         offset: UInt,
     ) {
-        val request = pendingSelectionRequest.incrementAndGet()
-        launchPresentation {
-            if (request != pendingSelectionRequest.get()) return@launchPresentation
-            pendingSelection?.close()
-            val previousTorrent = pendingSelectionTorrent
-            pendingSelectionTorrent = torrentId
-            state.update {
-                it.copy(
-                    files =
-                        it.files - torrentId - listOfNotNull(previousTorrent).toSet(),
-                )
-            }
-            pendingSelection =
-                subscribe(catalogSpec(torrentId, ViewProjection.FILES, offset), false)
+        request(pendingSelection) { epoch ->
+            releasePendingSelection(torrentId)
+            acquire(
+                pendingSelection,
+                epoch,
+                listOf(catalogSpec(torrentId, ViewProjection.FILES, offset)),
+                reduce = ::reducePendingSelection,
+            )
         }
     }
 
     fun clearPendingFileSelection() {
-        val request = pendingSelectionRequest.incrementAndGet()
-        launchPresentation {
-            if (request != pendingSelectionRequest.get()) return@launchPresentation
-            pendingSelection?.close()
-            pendingSelection = null
-            val torrentId = pendingSelectionTorrent
-            pendingSelectionTorrent = null
-            if (torrentId != null) state.update { it.copy(files = it.files - torrentId) }
-        }
+        request(pendingSelection) { releasePendingSelection(null) }
     }
 
     fun presentGlobal(
         presentation: GlobalPresentation,
         speedRange: SpeedRange = SpeedRange.MINUTES2,
     ) {
-        val request = globalRequest.incrementAndGet()
-        launchPresentation {
-            if (request != globalRequest.get()) return@launchPresentation
-            closeAll(global)
-            acquireGroup(
+        request(global) { epoch ->
+            global.release()
+            acquire(
                 global,
+                epoch,
                 when (presentation) {
                     GlobalPresentation.NONE -> emptyList()
                     GlobalPresentation.SPEED -> listOf(speedHistorySpec(speedRange))
@@ -235,22 +251,60 @@ internal class AndroidPresentationRepository(
         }
     }
 
-    /** Leases one Library page; null releases it. */
+    /**
+     * Leases one Library page; null releases it. The last page stays in the
+     * state after a release, stamped with the request it answers, so returning
+     * to the Library does not blank it.
+     */
     fun presentLibrary(request: LibraryMediaRequest?) {
-        val epoch = libraryRequest.incrementAndGet()
-        launchPresentation {
-            if (epoch != libraryRequest.get()) return@launchPresentation
-            library?.close()
-            library = null
-            // The previous collector has stopped, so its page cannot return.
-            state.update { it.copy(libraryMedia = null) }
-            if (request == null) return@launchPresentation
-            library =
-                subscribe(libraryMediaSpec(request), false) { reduced ->
-                    reduced.copy(
-                        libraryMedia = reduced.libraryMedia?.copy(request = request),
-                    )
-                }
+        request(library) { epoch ->
+            library.release()
+            // The previous collector has stopped, so its page is final.
+            state.value.libraryMedia?.let(::retainLibraryPage)
+            if (request == null) return@request
+            // Never another request's page: a miss clears it.
+            state.update { it.copy(libraryMedia = libraryPages[request]) }
+            val dropPage = { if (isCurrent(library, epoch)) dropLibraryPage(request) }
+            try {
+                acquire(
+                    library,
+                    epoch,
+                    listOf(libraryMediaSpec(request)),
+                    onEnded = dropPage,
+                ) { current, update -> reduceLibrary(current, update, request) }
+            } catch (error: Throwable) {
+                dropPage()
+                throw error
+            }
+        }
+    }
+
+    private fun reduceLibrary(
+        current: ProductState,
+        update: ViewUpdate,
+        request: LibraryMediaRequest,
+    ): ProductState {
+        val reduced = ProductStateReducer.reduce(current, update)
+        val page = reduced.libraryMedia
+        return if (page == null || page.request == request) {
+            reduced
+        } else {
+            reduced.copy(libraryMedia = page.copy(request = request))
+        }
+    }
+
+    /** Without a lease nothing refreshes the page, so it must not look current. */
+    private fun dropLibraryPage(request: LibraryMediaRequest) {
+        libraryPages.remove(request)
+        state.update { if (it.libraryMedia?.request == request) it.copy(libraryMedia = null) else it }
+    }
+
+    private fun retainLibraryPage(page: LibraryMediaViewState) {
+        val request = page.request ?: return
+        libraryPages.remove(request)
+        libraryPages[request] = page
+        while (libraryPages.size > MAX_RETAINED_LIBRARY_PAGES) {
+            libraryPages.remove(libraryPages.keys.first())
         }
     }
 
@@ -260,70 +314,99 @@ internal class AndroidPresentationRepository(
         categories: List<DiagnosticCategory>,
         torrentOnly: Boolean,
     ) {
-        val request = diagnosticRequest.incrementAndGet()
-        launchPresentation {
-            if (request != diagnosticRequest.get()) return@launchPresentation
-            diagnosticProfile = profile
-            diagnosticSeverity = severity
-            diagnosticCategories = categories
+        synchronized(admission) {
+            diagnosticFilter = DiagnosticFilter(profile, severity, categories)
             diagnosticTorrentOnly = torrentOnly
-            if (::client.isInitialized) replaceDiagnostics()
         }
+        requestDiagnostics()
     }
 
+    /** Leases diagnostics while a screen shows them. */
+    fun setDiagnosticsActive(active: Boolean) {
+        synchronized(admission) { diagnosticsActive = active }
+        requestDiagnostics()
+    }
+
+    /** Terminal: no later request subscribes, and every lease has ended on return. */
     suspend fun close() {
-        detailRequest.incrementAndGet()
-        pendingSelectionRequest.incrementAndGet()
-        globalRequest.incrementAndGet()
-        libraryRequest.incrementAndGet()
-        diagnosticRequest.incrementAndGet()
-        ownership.withLock {
+        synchronized(admission) {
             closed = true
-            list?.close()
-            list = null
-            rates?.close()
-            rates = null
-            closeAll(detail)
-            pendingSelection?.close()
-            pendingSelection = null
-            pendingSelectionTorrent = null
-            closeAll(global)
-            library?.close()
-            library = null
-            diagnostics?.close()
-            diagnostics = null
+            slots.forEach { it.epoch.incrementAndGet() }
+        }
+        coroutineScope {
+            slots.forEach { slot -> launch { slot.transition.withLock { slot.release() } } }
         }
     }
 
-    private fun launchPresentation(action: suspend () -> Unit) {
+    /** Requires [admission]. */
+    private fun select(torrentId: String): Boolean {
+        if (selectedTorrent == torrentId) return false
+        selectedTorrent = torrentId
+        state.update { it.copy(selectedTorrent = torrentId) }
+        return true
+    }
+
+    private fun isCurrent(
+        slot: Slot,
+        epoch: Long,
+    ) = !closed && !stopped.get() && slot.epoch.get() == epoch
+
+    /**
+     * Takes the slot's next epoch in the caller, then applies [action] if it
+     * is still the latest. [admit] runs under [admission] with the epoch, so
+     * desired values and request order agree; false drops the request.
+     */
+    private fun request(
+        slot: Slot,
+        admit: () -> Boolean = { true },
+        action: suspend (Long) -> Unit,
+    ) {
+        val epoch =
+            synchronized(admission) {
+                if (closed || stopped.get() || !admit()) return
+                slot.epoch.incrementAndGet()
+            }
         scope.launch {
             try {
-                ownership.withLock {
-                    // Closure and acquisition share one barrier. Request epochs
-                    // alone cannot fence a request submitted after close().
-                    if (closed || stopped.get()) return@withLock
-                    action()
-                }
+                slot.transition.withLock { if (isCurrent(slot, epoch)) action(epoch) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                if (!stopped.get() && currentCoroutineContext().isActive) onError(error)
+                // A superseded request's failure no longer describes any screen.
+                if (isCurrent(slot, epoch) && currentCoroutineContext().isActive) onError(error)
             }
         }
     }
 
-    private suspend fun acquireGroup(
-        subscriptions: MutableList<OwnedSubscription>,
+    /**
+     * Requires the slot's transition. Stops early once a newer request exists.
+     * [onEnded] runs if delivery fails or ends before the lease is released.
+     */
+    private suspend fun acquire(
+        slot: Slot,
+        epoch: Long,
         specs: List<SubscriptionSpec>,
+        driveSaf: Boolean = false,
+        onEnded: () -> Unit = {},
+        reduce: (ProductState, ViewUpdate) -> ProductState = ProductStateReducer::reduce,
     ) {
         try {
-            for (spec in specs) subscriptions += subscribe(spec, false)
+            for (spec in specs) {
+                // Teardown or an earlier member may have outlasted the request.
+                if (!isCurrent(slot, epoch)) return
+                val subscription = client.subscribe(spec)
+                if (!isCurrent(slot, epoch)) {
+                    subscription.close()
+                    return
+                }
+                slot.leases += collect(spec, subscription, driveSaf, onEnded, reduce)
+            }
         } catch (error: Throwable) {
             // Keep each acquisition owned immediately, including when a later
             // acquisition fails or is cancelled before the group is complete.
             withContext(NonCancellable) {
                 try {
-                    closeAll(subscriptions)
+                    slot.release()
                 } catch (cleanup: Throwable) {
                     error.addSuppressed(cleanup)
                 }
@@ -332,51 +415,89 @@ internal class AndroidPresentationRepository(
         }
     }
 
-    private suspend fun replaceDiagnostics() {
-        diagnostics?.close()
-        val selector =
-            if (diagnosticTorrentOnly && selectedTorrent != null) {
-                ViewSelector.Torrent(requireNotNull(selectedTorrent))
-            } else {
-                ViewSelector.TorrentList
-            }
-        diagnostics =
-            subscribe(
-                SubscriptionSpec(
-                    selector,
-                    ViewProjection.DIAGNOSTICS,
-                    // Retention is bounded to 2 MiB plus the snapshot envelope.
-                    // Use the existing 4-MiB subscription bound so resync can
-                    // restore the full retained history after queue overflow.
-                    DeliveryPolicy(100U, 4U * 1024U * 1024U),
-                    DiagnosticFilter(
-                        diagnosticProfile,
-                        diagnosticSeverity,
-                        diagnosticCategories,
-                    ),
-                    null,
-                ),
-                false,
-            )
+    private fun requestDiagnostics() {
+        // Applied by start() when the client is not available yet.
+        if (::client.isInitialized) request(diagnostics, action = ::applyDiagnostics)
     }
 
-    private suspend fun subscribe(
+    /** Converges the lease on the desired values, keeping a lease that already matches. */
+    private suspend fun applyDiagnostics(epoch: Long) {
+        val desired =
+            synchronized(admission) {
+                if (diagnosticsAlwaysActive || diagnosticsActive) diagnosticsSpec() else null
+            }
+        val current = diagnostics.leases.singleOrNull()
+        if (current != null && current.spec == desired && current.job.isActive) return
+        diagnostics.release()
+        if (desired != null) acquire(diagnostics, epoch, listOf(desired))
+    }
+
+    private suspend fun releasePendingSelection(next: String?) {
+        pendingSelection.release()
+        state.update { current ->
+            // The detail screen's own torrent keeps its page.
+            val dropped =
+                (current.pendingSelectionFiles.keys + listOfNotNull(next)) -
+                    listOfNotNull(detailTorrent).toSet()
+            current.copy(files = current.files - dropped, pendingSelectionFiles = emptyMap())
+        }
+    }
+
+    /** Reduces a pending selection's catalog against its own page, never the detail's. */
+    private fun reducePendingSelection(
+        current: ProductState,
+        update: ViewUpdate,
+    ): ProductState {
+        val reduced =
+            ProductStateReducer.reduce(
+                current.copy(files = current.pendingSelectionFiles),
+                update,
+            )
+        return reduced
+            .copy(files = current.files, pendingSelectionFiles = reduced.files)
+            .withPendingSelectionMirror()
+    }
+
+    private fun ProductState.withPendingSelectionMirror(): ProductState {
+        val owner = detailFilesTorrent
+        val mirrored = pendingSelectionFiles.filterKeys { it != owner }
+        return if (mirrored.all { (torrentId, page) -> files[torrentId] === page }) {
+            this
+        } else {
+            copy(files = files + mirrored)
+        }
+    }
+
+    private fun ProductState.retainingDetail(torrentId: String): ProductState =
+        copy(
+            pieces = pieces.retaining(torrentId),
+            files = files.retaining(torrentId),
+            trackers = trackers.retaining(torrentId),
+            peers = peers.retaining(torrentId),
+            swarms = swarms.retaining(torrentId),
+        )
+
+    private fun <V> Map<String, V>.retaining(torrentId: String): Map<String, V> =
+        if (keys.all { it == torrentId }) this else filterKeys { it == torrentId }
+
+    private fun collect(
         spec: SubscriptionSpec,
+        subscription: AndroidViewSubscription,
         driveSaf: Boolean,
-        // Applied in the same state update as the reduction.
-        annotate: (ProductState) -> ProductState = { it },
+        onEnded: () -> Unit,
+        reduce: (ProductState, ViewUpdate) -> ProductState,
     ): OwnedSubscription {
-        val subscription = client.subscribe(spec)
         val job =
             scope.launch {
+                var streamId: String? = null
                 try {
                     while (true) {
                         val update = subscription.nextUpdate() ?: break
+                        streamId = update.streamId
                         try {
                             var reduced: ProductState? = null
                             state.update { current ->
-                                annotate(ProductStateReducer.reduce(current, update))
-                                    .also { reduced = it }
+                                reduce(current, update).also { reduced = it }
                             }
                             val product = requireNotNull(reduced)
                             if (driveSaf) onTorrentListUpdate(update, product)
@@ -391,25 +512,51 @@ internal class AndroidPresentationRepository(
                             subscription.resync()
                         }
                     }
+                    onEnded()
                 } catch (error: Throwable) {
                     if (
                         !stopped.get() &&
                             currentCoroutineContext().isActive &&
                             error !is CancellationException
                     ) {
+                        onEnded()
                         onError(error)
                     }
                 } finally {
                     subscription.close()
+                    // No later update can continue a closed stream.
+                    streamId?.let { closed ->
+                        state.update { ProductStateReducer.retireStream(it, closed) }
+                    }
                 }
             }
-        return OwnedSubscription(subscription, job)
+        return OwnedSubscription(spec, subscription, job)
     }
 
-    private suspend fun closeAll(subscriptions: MutableList<OwnedSubscription>) {
-        subscriptions.forEach { it.close() }
-        subscriptions.clear()
-    }
+    private fun torrentListSpec() =
+        SubscriptionSpec(
+            ViewSelector.TorrentList,
+            ViewProjection.SUMMARY,
+            DeliveryPolicy(250U, LARGE_VIEW_QUEUE_BYTES),
+            null,
+            null,
+        )
+
+    /** Requires [admission]. */
+    private fun diagnosticsSpec() =
+        SubscriptionSpec(
+            selectedTorrent
+                ?.takeIf { diagnosticTorrentOnly }
+                ?.let(ViewSelector::Torrent)
+                ?: ViewSelector.TorrentList,
+            ViewProjection.DIAGNOSTICS,
+            // Retention is bounded to 2 MiB plus the snapshot envelope. Use
+            // the subscription ceiling so resync can restore the full
+            // retained history after queue overflow.
+            DeliveryPolicy(100U, LARGE_VIEW_QUEUE_BYTES),
+            diagnosticFilter,
+            null,
+        )
 
     private fun torrentSpecs(
         torrentId: String,
@@ -432,7 +579,7 @@ internal class AndroidPresentationRepository(
                     SubscriptionSpec(
                         ViewSelector.TorrentList,
                         ViewProjection.DISK,
-                        DeliveryPolicy(250U, 512U * 1024U),
+                        DeliveryPolicy(250U, SMALL_VIEW_QUEUE_BYTES),
                         null,
                         null,
                     ),
@@ -446,7 +593,7 @@ internal class AndroidPresentationRepository(
     ) = SubscriptionSpec(
         ViewSelector.Torrent(torrentId),
         projection,
-        DeliveryPolicy(interval, 512U * 1024U),
+        DeliveryPolicy(interval, LARGE_VIEW_QUEUE_BYTES),
         null,
         null,
     )
@@ -458,7 +605,7 @@ internal class AndroidPresentationRepository(
     ) = SubscriptionSpec(
         ViewSelector.Torrent(torrentId),
         projection,
-        DeliveryPolicy(250U, 512U * 1024U),
+        DeliveryPolicy(250U, LARGE_VIEW_QUEUE_BYTES),
         null,
         CatalogPageRequest(offset, FILE_CATALOG_PAGE_ROWS),
     )
@@ -467,7 +614,7 @@ internal class AndroidPresentationRepository(
         SubscriptionSpec(
             ViewSelector.Library(request.query),
             ViewProjection.LIBRARY_MEDIA,
-            DeliveryPolicy(250U, 512U * 1024U),
+            DeliveryPolicy(250U, LARGE_VIEW_QUEUE_BYTES),
             null,
             CatalogPageRequest(request.offset, request.limit),
         )
@@ -486,7 +633,7 @@ internal class AndroidPresentationRepository(
         SubscriptionSpec(
             ViewSelector.SessionCurrentRates(speedMetrics),
             ViewProjection.CURRENT_RATES,
-            DeliveryPolicy(500U, 512U * 1024U),
+            DeliveryPolicy(500U, SMALL_VIEW_QUEUE_BYTES),
             null,
             null,
         )
@@ -495,7 +642,7 @@ internal class AndroidPresentationRepository(
         SubscriptionSpec(
             ViewSelector.SessionSpeedHistory(range, speedMetrics),
             ViewProjection.SPEED_HISTORY,
-            DeliveryPolicy(500U, 512U * 1024U),
+            DeliveryPolicy(500U, SMALL_VIEW_QUEUE_BYTES),
             null,
             null,
         )
@@ -504,19 +651,20 @@ internal class AndroidPresentationRepository(
         SubscriptionSpec(
             ViewSelector.SessionDht,
             ViewProjection.DHT,
-            DeliveryPolicy(500U, 512U * 1024U),
+            DeliveryPolicy(500U, SMALL_VIEW_QUEUE_BYTES),
             null,
             null,
         )
 
-    private data class OwnedSubscription(
+    private class OwnedSubscription(
+        val spec: SubscriptionSpec,
         val subscription: AndroidViewSubscription,
         val job: Job,
     ) {
-        suspend fun close() {
+        /** Ends delivery; the caller joins [job] for termination. */
+        fun stop() {
             job.cancel()
             subscription.close()
-            job.join()
         }
     }
 }

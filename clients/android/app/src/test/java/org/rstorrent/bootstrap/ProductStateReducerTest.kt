@@ -1,15 +1,20 @@
 package org.rstorrent.bootstrap
 
 import java.math.BigInteger
+import java.util.BitSet
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.rstorrent.bootstrap.uniffi.SafStorageObjectKind
 import org.rstorrent.session.uniffi.ActivePiece
+import org.rstorrent.session.uniffi.ActivePieceFieldUpdate
 import org.rstorrent.session.uniffi.ActivePieceStageView
+import org.rstorrent.session.uniffi.ActivePieceUpdate
 import org.rstorrent.session.uniffi.ActiveSeedLimit
 import org.rstorrent.session.uniffi.AdvertisedPeerEndpointStatus
 import org.rstorrent.session.uniffi.ApplicationNetworkPrerequisiteView
@@ -17,6 +22,7 @@ import org.rstorrent.session.uniffi.ApplicationNetworkRuntimeState
 import org.rstorrent.session.uniffi.ApplicationNetworkRuntimeView
 import org.rstorrent.session.uniffi.BandwidthDirectionRuntimeView
 import org.rstorrent.session.uniffi.BandwidthRuntimeView
+import org.rstorrent.session.uniffi.CapabilityStatus
 import org.rstorrent.session.uniffi.CatalogPageRequest
 import org.rstorrent.session.uniffi.CatalogPageView
 import org.rstorrent.session.uniffi.ClientSettings
@@ -31,8 +37,10 @@ import org.rstorrent.session.uniffi.DiagnosticSeverity
 import org.rstorrent.session.uniffi.EffectiveListenerSettings
 import org.rstorrent.session.uniffi.EncryptionPolicy
 import org.rstorrent.session.uniffi.FileCatalogState
+import org.rstorrent.session.uniffi.FileFieldUpdate
 import org.rstorrent.session.uniffi.FileIndexRange
 import org.rstorrent.session.uniffi.FilePriority
+import org.rstorrent.session.uniffi.FileRowUpdate
 import org.rstorrent.session.uniffi.FileSelectionView
 import org.rstorrent.session.uniffi.FileView
 import org.rstorrent.session.uniffi.HttpsServerAuthenticationPolicy
@@ -53,6 +61,15 @@ import org.rstorrent.session.uniffi.MediaCatalogState
 import org.rstorrent.session.uniffi.MediaFileAvailability
 import org.rstorrent.session.uniffi.MediaItemView
 import org.rstorrent.session.uniffi.MediaRoleView
+import org.rstorrent.session.uniffi.PeerDirection
+import org.rstorrent.session.uniffi.PeerFieldCapabilities
+import org.rstorrent.session.uniffi.PeerFieldUpdate
+import org.rstorrent.session.uniffi.PeerLifecycle
+import org.rstorrent.session.uniffi.PeerRole
+import org.rstorrent.session.uniffi.PeerRowUpdate
+import org.rstorrent.session.uniffi.PeerSourceView
+import org.rstorrent.session.uniffi.PeerTransportKind
+import org.rstorrent.session.uniffi.PeerView
 import org.rstorrent.session.uniffi.PendingFileSelectionBase
 import org.rstorrent.session.uniffi.PortMappingPolicy
 import org.rstorrent.session.uniffi.PortMappingStatus
@@ -77,6 +94,10 @@ import org.rstorrent.session.uniffi.SpeedSeriesView
 import org.rstorrent.session.uniffi.StorageSettingsSnapshot
 import org.rstorrent.session.uniffi.StorageState
 import org.rstorrent.session.uniffi.SubscriptionSpec
+import org.rstorrent.session.uniffi.SwarmCatalogState
+import org.rstorrent.session.uniffi.SwarmCountsView
+import org.rstorrent.session.uniffi.SwarmPeerState
+import org.rstorrent.session.uniffi.SwarmPeerView
 import org.rstorrent.session.uniffi.TorrentEtaView
 import org.rstorrent.session.uniffi.TorrentFieldUpdate
 import org.rstorrent.session.uniffi.TorrentLifetimeView
@@ -1268,6 +1289,569 @@ class ProductStateReducerTest {
         assertEquals("torrent-000", sorted.first().torrentId)
         assertEquals("torrent-499", sorted.last().torrentId)
     }
+
+    @Test
+    fun retiredStreamsLeaveOnlyLivePositions() {
+        val state =
+            ProductStateReducer.reduce(
+                ProductState(),
+                update("1", "0", "1", diagnosticsSnapshot(listOf(diagnostic(1)))),
+            )
+        assertEquals(setOf("stream-1"), state.streams.keys)
+        assertSame(state, ProductStateReducer.retireStream(state, "unknown"))
+        val retired = ProductStateReducer.retireStream(state, "stream-1")
+        assertTrue(retired.streams.isEmpty())
+        assertSame(state.diagnostics, retired.diagnostics)
+        assertThrows(ViewContinuityException::class.java) {
+            ProductStateReducer.reduce(
+                retired,
+                update("2", "1", "2", diagnosticsPatch(listOf(diagnostic(2)))),
+            )
+        }
+    }
+
+    @Test
+    fun retiringTheNewestStreamKeepsTheDurableRevision() {
+        fun deliver(
+            state: ProductState,
+            stream: String,
+            revision: String,
+        ) = ProductStateReducer.reduce(
+            state,
+            update("1", "0", revision, diagnosticsSnapshot(emptyList())).copy(streamId = stream),
+        )
+        assertEquals("0", ProductState().latestDurableRevision())
+        var state = deliver(ProductState(), "list", "9")
+        state = deliver(state, "detail", "10")
+        state = ProductStateReducer.retireStream(state, "detail")
+        assertEquals(setOf("list"), state.streams.keys)
+        assertEquals("10", state.latestDurableRevision())
+
+        // A slower stream cannot lower it, and a rejected update cannot raise it.
+        state = deliver(state, "rates", "8")
+        assertEquals("10", state.latestDurableRevision())
+        assertThrows(ViewContinuityException::class.java) {
+            ProductStateReducer.reduce(
+                state,
+                update("7", "99", "100", diagnosticsPatch(emptyList())).copy(streamId = "list"),
+            )
+        }
+        assertEquals("10", state.latestDurableRevision())
+        state = deliver(state, "list", "18446744073709551615")
+        assertEquals("18446744073709551615", state.latestDurableRevision())
+    }
+
+    @Test
+    fun patchesWithoutRowChangesKeepRowIdentity() {
+        val stream = Stream()
+        stream.snapshot(
+            ViewSnapshot.TorrentList(listOf(torrent("a", TorrentState.PAUSED)), storage(), clientSettings()),
+        )
+        stream.snapshot(filesSnapshot(1))
+        stream.snapshot(ViewSnapshot.Peers(TORRENT_ID, listOf(peer(0))))
+        stream.snapshot(swarmSnapshot(1))
+        stream.snapshot(pieceSnapshot(listOf(IndexRange(0U, 4U)), listOf(activePiece(9))))
+        val before = stream.state
+        stream.patch(ViewPatch.TorrentList(emptyList(), emptyList(), emptyList(), storage(), null))
+        stream.patch(ViewPatch.Files(TORRENT_ID, emptyList(), emptyList(), emptyList()))
+        stream.patch(ViewPatch.Peers(TORRENT_ID, emptyList(), emptyList(), emptyList()))
+        stream.patch(swarmPatch("9", emptyList(), emptyList()))
+        stream.patch(piecePatch())
+        stream.patch(ViewPatch.Diagnostics(emptyList(), DiagnosticRetention("5", "5")))
+        val after = stream.state
+        assertSame(before.torrents, after.torrents)
+        assertSame(before.files, after.files)
+        assertSame(before.peers, after.peers)
+        assertSame(before.swarms.getValue(TORRENT_ID).peers, after.swarms.getValue(TORRENT_ID).peers)
+        assertEquals("9", after.swarms.getValue(TORRENT_ID).capturedMillis)
+        assertSame(before.pieces, after.pieces)
+        assertSame(before.diagnostics, after.diagnostics)
+        assertEquals("5", after.diagnosticSourceEvicted)
+
+        // Removal still copies, and leaves the earlier state intact.
+        stream.patch(ViewPatch.TorrentList(emptyList(), emptyList(), listOf("a"), null, null))
+        assertTrue(stream.state.torrents.isEmpty())
+        assertEquals(setOf("a"), after.torrents.keys)
+    }
+
+    @Test
+    fun emptyAndDuplicateFieldUpdatesAreRejected() {
+        val stream = Stream()
+        stream.snapshot(filesSnapshot(1))
+        stream.snapshot(ViewSnapshot.Peers(TORRENT_ID, listOf(peer(0))))
+        stream.snapshot(pieceSnapshot(emptyList(), listOf(activePiece(1))))
+        fun rejects(patch: ViewPatch) {
+            assertThrows(ViewContinuityException::class.java) { stream.patch(patch) }
+        }
+        rejects(filesPatch("file-0", emptyList()))
+        rejects(
+            filesPatch(
+                "file-0",
+                listOf(
+                    FileFieldUpdate.DoneBytes("1"),
+                    FileFieldUpdate.VerifiedBytes("1"),
+                    FileFieldUpdate.DoneBytes("2"),
+                ),
+            ),
+        )
+        rejects(
+            ViewPatch.Peers(
+                TORRENT_ID,
+                emptyList(),
+                listOf(
+                    PeerRowUpdate(
+                        "peer-0",
+                        listOf(PeerFieldUpdate.PeerId(null), PeerFieldUpdate.PeerId(null)),
+                    ),
+                ),
+                emptyList(),
+            ),
+        )
+        rejects(piecePatch(updates = listOf(ActivePieceUpdate("1:1", emptyList()))))
+        // Distinct field types carrying equal values are not duplicates.
+        stream.patch(
+            filesPatch(
+                "file-0",
+                listOf(FileFieldUpdate.DoneBytes("7"), FileFieldUpdate.VerifiedBytes("7")),
+            ),
+        )
+        assertEquals("7", stream.state.files.getValue(TORRENT_ID).files.getValue("file-0").verifiedBytes)
+    }
+
+    @Test
+    fun diagnosticMergeMatchesASortedDeduplicatedUnion() {
+        val random = Random(406)
+        repeat(200) {
+            val initial = List(random.nextInt(0, 700)) { diagnostic(random.nextInt(2_000), "old") }
+            val stream = Stream()
+            stream.apply(diagnosticsSnapshot(initial.distinctBy { it.sequence }.sortedBy { it.sequence.toInt() }))
+            var expected = stream.state.diagnostics
+            var evicted = stream.state.diagnosticLocalEvicted
+            repeat(5) { round ->
+                val floor = if (random.nextBoolean()) 2_000 * (round + 1) else 0
+                val events =
+                    List(random.nextInt(0, 700)) {
+                        diagnostic(floor + random.nextInt(2_000), "new-$round-$it")
+                    }
+                stream.apply(diagnosticsPatch(events))
+                val union =
+                    (expected + events)
+                        .associateBy(DiagnosticEvent::sequence)
+                        .values
+                        .sortedBy { it.sequence.toULong() }
+                expected = union.takeLast(512)
+                evicted += (union.size - expected.size).toULong()
+                assertEquals(expected, stream.state.diagnostics)
+                assertEquals(evicted, stream.state.diagnosticLocalEvicted)
+            }
+        }
+    }
+
+    @Test
+    fun batchedPieceRangesMatchABitmap() {
+        val random = Random(406)
+        repeat(300) {
+            val pieces = random.nextInt(1, 200)
+            val expected = BitSet(pieces)
+            fun ranges() =
+                List(random.nextInt(0, 12)) {
+                    val start = random.nextInt(pieces)
+                    IndexRange(start.toUInt(), random.nextInt(start + 1, pieces + 1).toUInt())
+                }
+            val stream = Stream()
+            stream.snapshot(pieceSnapshot(emptyList(), emptyList()))
+            repeat(10) {
+                val cleared = ranges()
+                val verified = ranges()
+                cleared.forEach { expected.clear(it.start.toInt(), it.endExclusive.toInt()) }
+                verified.forEach { expected.set(it.start.toInt(), it.endExclusive.toInt()) }
+                stream.patch(piecePatch(verified = verified, cleared = cleared))
+                assertEquals(
+                    expected.toRanges(),
+                    stream.state.pieces.getValue(TORRENT_ID).verified,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun activePiecesStayOrderedAcrossUpdatesInsertionsAndRemovals() {
+        val stream = Stream()
+        stream.snapshot(pieceSnapshot(emptyList(), listOf(activePiece(30), activePiece(10))))
+        stream.patch(
+            piecePatch(
+                updates =
+                    listOf(ActivePieceUpdate("30:1", listOf(ActivePieceFieldUpdate.AgeMillis("99")))),
+            ),
+        )
+        fun active() = stream.state.pieces.getValue(TORRENT_ID).active
+        assertEquals(listOf("10:1", "30:1"), active().map { it.pieceId })
+        assertEquals("99", active().last().ageMillis)
+        stream.patch(piecePatch(upsert = listOf(activePiece(20)), removed = listOf("10:1")))
+        assertEquals(listOf("20:1", "30:1"), active().map { it.pieceId })
+        assertThrows(ViewContinuityException::class.java) {
+            stream.patch(
+                piecePatch(
+                    updates =
+                        listOf(ActivePieceUpdate("10:1", listOf(ActivePieceFieldUpdate.AgeMillis("1")))),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun twoThousandTorrentsKeepPaceWithTheirPatches() {
+        val stream = Stream()
+        stream.snapshot(
+            ViewSnapshot.TorrentList(
+                List(2_000) { torrent("torrent-$it", TorrentState.DOWNLOADING) },
+                storage(),
+                clientSettings(),
+            ),
+        )
+        keepsPace(ticks = 60, intervalMillis = 250) { tick ->
+            stream.patch(
+                ViewPatch.TorrentList(
+                    emptyList(),
+                    List(2_000) {
+                        TorrentRowUpdate(
+                            "torrent-$it",
+                            listOf(
+                                TorrentFieldUpdate.ReceivedBytes("${tick * 1_000 + it}"),
+                                TorrentFieldUpdate.StoredBytes("$tick"),
+                                TorrentFieldUpdate.PayloadDownloadRateBytes("${tick + it}"),
+                            ),
+                        )
+                    },
+                    emptyList(),
+                    null,
+                    null,
+                ),
+            )
+        }
+        assertEquals(2_000, stream.state.torrents.size)
+        assertEquals("60999", stream.state.torrents.getValue("torrent-1999").receivedBytes)
+        assertEquals("59", stream.state.torrents.getValue("torrent-0").storedBytes)
+        assertEquals("torrent-0", stream.state.torrents.keys.first())
+    }
+
+    @Test
+    fun aFullFilePageKeepsPaceWithItsPatches() {
+        val stream = Stream()
+        stream.snapshot(filesSnapshot(1_024))
+        keepsPace(ticks = 60, intervalMillis = 250) { tick ->
+            stream.patch(
+                ViewPatch.Files(
+                    TORRENT_ID,
+                    emptyList(),
+                    List(1_024) {
+                        FileRowUpdate(
+                            "file-$it",
+                            listOf(
+                                FileFieldUpdate.DoneBytes("${tick + it}"),
+                                FileFieldUpdate.VerifiedBytes("$tick"),
+                            ),
+                        )
+                    },
+                    emptyList(),
+                ),
+            )
+        }
+        val files = stream.state.files.getValue(TORRENT_ID).files
+        assertEquals(1_024, files.size)
+        assertEquals("1082", files.getValue("file-1023").doneBytes)
+        assertEquals("59", files.getValue("file-0").verifiedBytes)
+    }
+
+    @Test
+    fun fullPeerAndSwarmViewsKeepPaceWithTheirPatches() {
+        val stream = Stream()
+        stream.snapshot(ViewSnapshot.Peers(TORRENT_ID, List(500, ::peer)))
+        stream.snapshot(swarmSnapshot(2_000))
+        keepsPace(ticks = 60, intervalMillis = 250) { tick ->
+            // Every tick updates each peer, replaces one, and turns over swarm rows.
+            stream.patch(
+                ViewPatch.Peers(
+                    TORRENT_ID,
+                    listOf(peer(500 + tick)),
+                    List(499) {
+                        PeerRowUpdate(
+                            "peer-${tick + 1 + it}",
+                            listOf(
+                                PeerFieldUpdate.PayloadDownloadRateBytes("$tick"),
+                                PeerFieldUpdate.PendingRequests(tick.toUInt()),
+                            ),
+                        )
+                    },
+                    listOf("peer-$tick"),
+                ),
+            )
+            stream.patch(
+                swarmPatch(
+                    "$tick",
+                    List(2_000) { swarmPeer(it).copy(dialAttempts = tick.toUInt()) },
+                    emptyList(),
+                ),
+            )
+        }
+        val peers = stream.state.peers.getValue(TORRENT_ID)
+        assertEquals(500, peers.size)
+        assertFalse("peer-59" in peers)
+        assertEquals("59", peers.getValue("peer-60").payloadDownloadRateBytes)
+        val swarm = stream.state.swarms.getValue(TORRENT_ID)
+        assertEquals(2_000, swarm.peers.size)
+        assertTrue(swarm.peers.values.all { it.dialAttempts == 59U })
+    }
+
+    @Test
+    fun diagnosticBurstsKeepPaceAndCountEveryEviction() {
+        val stream = Stream()
+        stream.apply(diagnosticsSnapshot(List(512, ::diagnostic)))
+        keepsPace(ticks = 200, intervalMillis = 100) { tick ->
+            val first = 512 * (tick + 1)
+            stream.apply(diagnosticsPatch(List(512) { diagnostic(first + it) }))
+        }
+        val last = 512 * 201 - 1
+        assertEquals(
+            (last - 511..last).map(Int::toString),
+            stream.state.diagnostics.map { it.sequence },
+        )
+        assertEquals((512 * 200).toULong(), stream.state.diagnosticLocalEvicted)
+    }
+
+    @Test
+    fun fragmentedPiecesKeepPaceWithTheirPatches() {
+        // Every other piece of 20,000 verified: 10,000 separate ranges.
+        val fragments = List(10_000) { IndexRange((it * 2).toUInt(), (it * 2 + 1).toUInt()) }
+        val stream = Stream()
+        stream.snapshot(pieceSnapshot(fragments, List(200) { activePiece(it * 2 + 1) }))
+        keepsPace(ticks = 60, intervalMillis = 100) { tick ->
+            // Alternately fill and reopen 1,000 separate gaps.
+            val gaps = List(1_000) { IndexRange((it * 20 + 1).toUInt(), (it * 20 + 2).toUInt()) }
+            stream.patch(
+                piecePatch(
+                    verified = if (tick % 2 == 0) gaps else emptyList(),
+                    cleared = if (tick % 2 == 1) gaps else emptyList(),
+                    updates =
+                        List(200) {
+                            ActivePieceUpdate(
+                                "${it * 2 + 1}:1",
+                                listOf(ActivePieceFieldUpdate.AgeMillis("$tick")),
+                            )
+                        },
+                ),
+            )
+            assertEquals(
+                if (tick % 2 == 0) 9_000 else 10_000,
+                stream.state.pieces.getValue(TORRENT_ID).verified.size,
+            )
+        }
+        val pieces = stream.state.pieces.getValue(TORRENT_ID)
+        assertEquals(fragments, pieces.verified)
+        assertEquals(200, pieces.active.size)
+        assertTrue(pieces.active.all { it.ageMillis == "59" })
+    }
+
+    /** Feeds one continuous stream, so each step only names its payload. */
+    private inner class Stream {
+        var state = ProductState()
+            private set
+        private var sequence = 0
+
+        fun snapshot(snapshot: ViewSnapshot) = apply(ViewUpdatePayload.Snapshot(snapshot))
+
+        fun patch(patch: ViewPatch) = apply(ViewUpdatePayload.Patch(patch))
+
+        fun apply(payload: ViewUpdatePayload) {
+            val next = sequence + 1
+            state = ProductStateReducer.reduce(state, update("$next", "$sequence", "$next", payload))
+            sequence = next
+        }
+    }
+
+    /** The reducer must absorb patches at least as fast as the stream delivers them. */
+    private fun keepsPace(
+        ticks: Int,
+        intervalMillis: Long,
+        step: (Int) -> Unit,
+    ) {
+        val started = System.nanoTime()
+        repeat(ticks, step)
+        val elapsed = (System.nanoTime() - started) / 1_000_000
+        val budget = ticks * intervalMillis
+        assertTrue("$ticks ticks took $elapsed ms of $budget ms", elapsed < budget)
+    }
+
+    private fun BitSet.toRanges(): List<IndexRange> =
+        buildList {
+            var start = nextSetBit(0)
+            while (start >= 0) {
+                val end = nextClearBit(start)
+                add(IndexRange(start.toUInt(), end.toUInt()))
+                start = nextSetBit(end)
+            }
+        }
+
+    private fun diagnostic(
+        sequence: Int,
+        code: String = "code",
+    ) = DiagnosticEvent(
+        "$sequence",
+        "1000",
+        DiagnosticSeverity.INFO,
+        DiagnosticCategory("discovery.peer"),
+        code,
+        null,
+        "message",
+        emptyList(),
+        emptyList(),
+    )
+
+    private fun diagnosticsSnapshot(events: List<DiagnosticEvent>) =
+        ViewUpdatePayload.Snapshot(ViewSnapshot.Diagnostics(events, DiagnosticRetention("0", "0")))
+
+    private fun diagnosticsPatch(events: List<DiagnosticEvent>) =
+        ViewUpdatePayload.Patch(ViewPatch.Diagnostics(events, DiagnosticRetention("0", "0")))
+
+    private fun filesSnapshot(count: Int) =
+        ViewSnapshot.Files(
+            TORRENT_ID,
+            FileCatalogState.AVAILABLE,
+            null,
+            CatalogPageView(0U, 1_024U, count.toUInt(), null),
+            List(count) { file("file-$it", it.toUInt()) },
+        )
+
+    private fun filesPatch(
+        id: String,
+        fields: List<FileFieldUpdate>,
+    ) = ViewPatch.Files(TORRENT_ID, emptyList(), listOf(FileRowUpdate(id, fields)), emptyList())
+
+    private fun activePiece(index: Int) =
+        ActivePiece(
+            "$index:1",
+            index.toUInt(),
+            1U,
+            16_384U,
+            ActivePieceStageView.REQUESTED,
+            emptyList(),
+            emptyList(),
+            emptyList(),
+            "0",
+            null,
+        )
+
+    private fun pieceSnapshot(
+        verified: List<IndexRange>,
+        active: List<ActivePiece>,
+    ) = ViewSnapshot.PieceActivity(TORRENT_ID, 20_000U, verified, active)
+
+    private fun piecePatch(
+        verified: List<IndexRange> = emptyList(),
+        cleared: List<IndexRange> = emptyList(),
+        upsert: List<ActivePiece> = emptyList(),
+        updates: List<ActivePieceUpdate> = emptyList(),
+        removed: List<String> = emptyList(),
+    ) = ViewPatch.PieceActivity(TORRENT_ID, 20_000U, verified, cleared, upsert, updates, removed)
+
+    private fun swarmSnapshot(count: Int) =
+        ViewSnapshot.Swarm(
+            TORRENT_ID,
+            SwarmCatalogState.ACTIVE,
+            "0",
+            2_000U,
+            swarmCounts(),
+            List(count, ::swarmPeer),
+        )
+
+    private fun swarmPatch(
+        capturedMillis: String,
+        upsert: List<SwarmPeerView>,
+        removed: List<String>,
+    ) = ViewPatch.Swarm(
+        TORRENT_ID,
+        SwarmCatalogState.ACTIVE,
+        capturedMillis,
+        2_000U,
+        swarmCounts(),
+        upsert,
+        removed,
+    )
+
+    private fun swarmCounts() = SwarmCountsView(2_000U, 2_000U, 0U, 0U, 0U, 0U, 0U, 0U)
+
+    private fun swarmPeer(index: Int) =
+        SwarmPeerView(
+            peerRecordId = "record-$index",
+            torrentId = TORRENT_ID,
+            endpoint = "192.0.2.1:${index + 1}",
+            sources = listOf(PeerSourceView.TRACKER),
+            state = SwarmPeerState.ELIGIBLE,
+            connectable = true,
+            firstObservedAgeMillis = "0",
+            lastObservedAgeMillis = "0",
+            retryInMillis = null,
+            dialAttempts = 0U,
+            consecutiveFailures = 0U,
+            totalFailures = 0U,
+            lastDialAgeMillis = null,
+            lastConnectedAgeMillis = null,
+            lastFailure = null,
+            lastFailureAgeMillis = null,
+            payloadDownloadedBytes = "0",
+            payloadUploadedBytes = "0",
+            trustPoints = 0,
+            hashFailures = 0U.toUByte(),
+            validPieces = 0U,
+            onParole = false,
+        )
+
+    private fun peer(index: Int) =
+        PeerView(
+            connectionId = "peer-$index",
+            torrentId = TORRENT_ID,
+            peerRecordId = null,
+            direction = PeerDirection.OUTGOING,
+            transport = PeerTransportKind.TCP,
+            lifecycle = PeerLifecycle.CONNECTED,
+            role = PeerRole.CONTENT,
+            peerFlags = emptyList(),
+            mseMethod = null,
+            lifecycleAgeMillis = "0",
+            remoteEndpoint = "192.0.2.1:${index + 1}",
+            localEndpoint = null,
+            sources = listOf(PeerSourceView.TRACKER),
+            peerId = null,
+            clientName = null,
+            supportsExtensions = null,
+            supportsUtMetadata = null,
+            localInterested = null,
+            remoteInterested = null,
+            remoteChoking = null,
+            localChoking = null,
+            availablePieceCount = null,
+            wantedPieceCount = null,
+            payloadDownloadRateBytes = null,
+            payloadDownloadedBytes = null,
+            protocolDownloadRateBytes = null,
+            protocolDownloadedBytes = null,
+            payloadUploadRateBytes = null,
+            payloadUploadedBytes = null,
+            pendingRequests = null,
+            targetRequests = null,
+            queuedPayloadBytes = null,
+            oldestRequestAgeMillis = null,
+            requestTimeoutMillis = null,
+            requestPhase = null,
+            connectedAgeMillis = null,
+            lastUsefulAgeMillis = null,
+            lastPayloadAgeMillis = null,
+            disconnectReason = null,
+            capabilities =
+                CapabilityStatus.AVAILABLE.let {
+                    PeerFieldCapabilities(it, it, it, it, it, it, it, it, it)
+                },
+        )
 
     private fun storage(): StorageSettingsSnapshot =
         StorageSettingsSnapshot(emptyList(), null, false, true)

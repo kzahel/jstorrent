@@ -445,11 +445,7 @@ internal fun ProductState.presentedTorrent(torrent: TorrentView?): TorrentView? 
     )
 }
 
-internal fun ProductState.latestDurableRevision(): String =
-    streams.values
-        .map(StreamPosition::revision)
-        .maxWithOrNull(::compareSettingsRevisions)
-        ?: "0"
+internal fun ProductState.latestDurableRevision(): String = latestDurableRevision ?: "0"
 
 internal fun compareSettingsRevisions(left: String, right: String): Int {
     require(isCanonicalRevision(left) && isCanonicalRevision(right))

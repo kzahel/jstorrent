@@ -109,6 +109,7 @@ import org.rstorrent.session.uniffi.ResponseOutcome
 import org.rstorrent.session.uniffi.SpeedMetric
 import org.rstorrent.session.uniffi.SpeedRange
 import org.rstorrent.session.uniffi.StorageRootAvailability
+import org.rstorrent.session.uniffi.StorageSettingsSnapshot
 import org.rstorrent.session.uniffi.SubscriptionSpec
 import org.rstorrent.session.uniffi.TorrentListImportTarget
 import org.rstorrent.session.uniffi.TorrentState
@@ -160,9 +161,7 @@ class ProductEngineService : Service() {
     private var startupRejection: StartupRejection? = null
     private val shutdownComplete = CompletableDeferred<Unit>()
     private val clientReady = CompletableDeferred<Unit>()
-    private val presentationReady = CompletableDeferred<Unit>()
-    private val pendingSelectionPresentation = PendingSelectionPresentation(::withPresentation)
-    private val libraryPresentation = LatestPresentationRequest(::withPresentation)
+    private val presentationRequests = PresentationRequests()
     private val mutableState = MutableStateFlow(ProductState())
     val state: StateFlow<ProductState> = mutableState.asStateFlow()
 
@@ -214,6 +213,8 @@ class ProductEngineService : Service() {
     private val companionOwnerMutation = Mutex()
     @Volatile private var safStorageJobs: List<Job> = emptyList()
     @Volatile private var defaultSafRootId: String? = null
+    /** The storage view the published root state was derived from. */
+    @Volatile private var presentedSafStorage: StorageSettingsSnapshot? = null
     private val safRootMutation = Mutex()
     private val safWork = ConcurrentHashMap.newKeySet<String>()
     private val safDirectCompletions = ConcurrentHashMap.newKeySet<String>()
@@ -443,9 +444,6 @@ class ProductEngineService : Service() {
                 if (!clientReady.isCompleted) {
                     clientReady.completeExceptionally(error)
                 }
-                if (!presentationReady.isCompleted) {
-                    presentationReady.completeExceptionally(error)
-                }
                 Log.e(TAG, "product service initialization failed", error)
                 val catalogRecovery = (error as? ProductCatalogOpenException)?.let(::diagnoseCatalogOpenFailure)
                 mutableState.update {
@@ -653,14 +651,17 @@ class ProductEngineService : Service() {
                 }
             }
         networkConvergenceWake.trySend(Unit)
+        presentedSafStorage = null
         presentationRepository =
             AndroidPresentationRepository(
                 scope,
                 mutableState,
                 stopped,
                 onUpdate = { update, product, driveSaf ->
-                    updateSafRootState(product)
-                    traceUpdate(update, product)
+                    // Only the torrent list carries storage, settings and
+                    // torrent work; other streams tick several times a second.
+                    if (driveSaf) updateSafRootState(product)
+                    if (BuildConfig.DEBUG) traceUpdate(update, product)
                     if (driveSaf) {
                         lifecycleCoordinator.updateWork(
                             classifyProductLifetimeTorrentViews(
@@ -668,8 +669,8 @@ class ProductEngineService : Service() {
                             ),
                         )
                         advanceSaf(product)
+                        driveSettingsMutations()
                     }
-                    driveSettingsMutations()
                 },
                 onTorrentListUpdate = notificationCoordinator::onTorrentListUpdate,
                 onTorrentListReset = {
@@ -680,7 +681,11 @@ class ProductEngineService : Service() {
             )
         presentationRepository.start(client)
         startupCheckpoint("presentation")
-        if (!presentationReady.isCompleted) presentationReady.complete(Unit)
+        if (presentationRequests.attach(presentationRepository)) {
+            mutableState.update {
+                it.copy(presentationGeneration = it.presentationGeneration + 1L)
+            }
+        }
         reconcileSafRootRegistry()
         startupCheckpoint("root_registry")
         val storageRootHealthy = client.probeSafStorageRoots()
@@ -2643,9 +2648,32 @@ class ProductEngineService : Service() {
         }
     }
 
+    /**
+     * Rechecks the download folder's persisted grant, which Android settings
+     * can revoke while the app is away. Call it when the activity resumes.
+     */
+    fun refreshSafStorageState() {
+        // Startup and a data reset derive this state themselves.
+        if (!clientOpen || dataResetActive.get()) return
+        scope.launch {
+            try {
+                clientReady.await()
+                safRootMutation.withLock {
+                    if (clientOpen && !dataResetActive.get()) refreshSafRootState()
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                // A stop or reset may close the client under this read.
+                if (!stopped.get() && !dataResetActive.get()) reportError(error)
+            }
+        }
+    }
+
     private suspend fun refreshSafRootState() {
         val storage = client.safStorageSnapshot()
         defaultSafRootId = storage.defaultRoot
+        presentedSafStorage = storage
         val current = storage.roots.singleOrNull { it.rootId == storage.defaultRoot }
         val ready =
             current?.availability == StorageRootAvailability.AVAILABLE &&
@@ -2668,8 +2696,15 @@ class ProductEngineService : Service() {
         notifyExternalRootAvailability(ready)
     }
 
+    /**
+     * Follows engine storage changes. Resolving the grant decodes the registry
+     * and calls the system, so an unchanged view is skipped; changes to the
+     * registry or its grants go through [refreshSafRootState].
+     */
     private fun updateSafRootState(product: ProductState) {
         val storage = product.storage ?: return
+        if (storage == presentedSafStorage) return
+        presentedSafStorage = storage
         defaultSafRootId = storage.defaultRoot
         val current = storage.roots.singleOrNull { it.rootId == storage.defaultRoot }
         val ready =
@@ -3788,6 +3823,9 @@ class ProductEngineService : Service() {
 
     private suspend fun closeClientForDataReset() {
         if (!clientOpen) return
+        // Before the first suspension: requests made during teardown wait for
+        // the replacement repository instead of reaching the closing one.
+        presentationRequests.detach()
         networkConvergenceJob?.cancelAndJoin()
         networkConvergenceJob = null
         if (::presentationRepository.isInitialized) presentationRepository.close()
@@ -3876,6 +3914,7 @@ class ProductEngineService : Service() {
                 sharePeerHintChoice = current.sharePeerHintChoice,
                 network = current.network,
                 notifications = current.notifications,
+                presentationGeneration = current.presentationGeneration,
             )
         }
     }
@@ -4347,48 +4386,57 @@ class ProductEngineService : Service() {
     }
 
     fun selectTorrent(torrentId: String) {
-        withPresentation { it.selectTorrent(torrentId) }
+        presentationRequests.selectTorrent(torrentId)
     }
 
     fun presentTorrent(
         torrentId: String,
         presentation: TorrentPresentation,
+        ownerToken: Any? = null,
     ) {
-        withPresentation { it.presentTorrent(torrentId, presentation) }
+        presentationRequests.presentTorrent(torrentId, presentation, ownerToken)
     }
 
-    fun clearTorrentPresentation(torrentId: String) {
-        withPresentation { it.clearTorrent(torrentId) }
+    /**
+     * Pass the [ownerToken] the screen presented with, so a leaving screen
+     * cannot clear a newer screen of the same torrent.
+     */
+    fun clearTorrentPresentation(
+        torrentId: String,
+        ownerToken: Any? = null,
+    ) {
+        presentationRequests.clearTorrent(torrentId, ownerToken)
     }
 
     fun presentCatalogPage(
         torrentId: String,
         presentation: TorrentPresentation,
         offset: UInt,
+        ownerToken: Any? = null,
     ) {
-        withPresentation { it.presentCatalogPage(torrentId, presentation, offset) }
+        presentationRequests.presentCatalogPage(torrentId, presentation, offset, ownerToken)
     }
 
     fun presentPendingFileSelection(
         torrentId: String,
         offset: UInt,
     ) {
-        pendingSelectionPresentation.present(torrentId, offset)
+        presentationRequests.presentPendingFileSelection(torrentId, offset)
     }
 
     fun clearPendingFileSelection() {
-        pendingSelectionPresentation.clear()
+        presentationRequests.clearPendingFileSelection()
     }
 
     fun presentGlobal(
         presentation: GlobalPresentation,
         speedRange: SpeedRange = SpeedRange.MINUTES2,
     ) {
-        withPresentation { it.presentGlobal(presentation, speedRange) }
+        presentationRequests.presentGlobal(presentation, speedRange)
     }
 
     fun presentLibrary(request: LibraryMediaRequest?) {
-        libraryPresentation.submit { it.presentLibrary(request) }
+        presentationRequests.presentLibrary(request)
     }
 
     fun configureDiagnostics(
@@ -4397,18 +4445,15 @@ class ProductEngineService : Service() {
         categories: List<DiagnosticCategory>,
         torrentOnly: Boolean,
     ) {
-        withPresentation { it.configureDiagnostics(profile, severity, categories, torrentOnly) }
+        presentationRequests.configureDiagnostics(profile, severity, categories, torrentOnly)
     }
 
-    private fun withPresentation(action: (AndroidPresentationRepository) -> Unit) {
-        scope.launch {
-            try {
-                presentationReady.await()
-                action(presentationRepository)
-            } catch (error: Throwable) {
-                if (!stopped.get() && error !is CancellationException) reportError(error)
-            }
-        }
+    /**
+     * Leases the diagnostic stream while Logs is visible. Debug builds keep it
+     * leased regardless, for the evidence runners that read the log.
+     */
+    fun setDiagnosticsActive(active: Boolean) {
+        presentationRequests.setDiagnosticsActive(active)
     }
 
     private fun dispatch(command: Command) {
@@ -4658,26 +4703,13 @@ class ProductEngineService : Service() {
 
     private fun advanceSaf(product: ProductState) {
         safDirectCompletions.retainAll(product.torrents.keys)
+        reportDirectCompletions(
+            product.torrents.values
+                .filter { it.state == TorrentState.COMPLETE && it.removalState == null }
+                .map { it.torrentId }
+                .filter(safDirectCompletions::add),
+        )
         for (torrent in product.torrents.values) {
-            if (torrent.state == TorrentState.COMPLETE && torrent.removalState == null) {
-                if (safDirectCompletions.add(torrent.torrentId)) {
-                    scope.launch {
-                        try {
-                            val snapshot = client.safStoragePoolSnapshot()
-                            Log.i(
-                                TAG,
-                                "saf_direct_complete torrent=${torrent.torrentId} " +
-                                    "limit=${snapshot.limit} " +
-                                    "owned_high_water=${snapshot.ownedHighWater} " +
-                                    "pending_high_water=${snapshot.platformPendingHighWater}",
-                            )
-                        } catch (error: Throwable) {
-                            safDirectCompletions.remove(torrent.torrentId)
-                            reportError(error)
-                        }
-                    }
-                }
-            }
             if (torrent.removalState != RemovalState.AWAITING_PLATFORM) continue
             if (dataResetActive.get()) continue
             val action = "removal"
@@ -4725,6 +4757,28 @@ class ProductEngineService : Service() {
                 } finally {
                     safWork.remove(key)
                 }
+            }
+        }
+    }
+
+    /** One pool snapshot per batch: startup restores every completed torrent at once. */
+    private fun reportDirectCompletions(torrentIds: List<String>) {
+        if (torrentIds.isEmpty()) return
+        scope.launch {
+            try {
+                val snapshot = client.safStoragePoolSnapshot()
+                for (torrentId in torrentIds) {
+                    Log.i(
+                        TAG,
+                        "saf_direct_complete torrent=$torrentId " +
+                            "limit=${snapshot.limit} " +
+                            "owned_high_water=${snapshot.ownedHighWater} " +
+                            "pending_high_water=${snapshot.platformPendingHighWater}",
+                    )
+                }
+            } catch (error: Throwable) {
+                torrentIds.forEach(safDirectCompletions::remove)
+                reportError(error)
             }
         }
     }
@@ -4842,7 +4896,7 @@ class ProductEngineService : Service() {
                 ?.value
                 ?.let { it as? DiagnosticValue.Text }
                 ?.value
-                ?.replace(Regex("\\s+"), "_")
+                ?.replace(TRACE_WHITESPACE, "_")
                 ?: "none"
         Log.i(
             TAG,
@@ -5406,6 +5460,7 @@ class ProductEngineService : Service() {
     }
 
     companion object {
+        private val TRACE_WHITESPACE = Regex("\\s+")
         const val ACTION_STOP = "org.rstorrent.bootstrap.PRODUCT_STOP"
         const val ACTION_ENABLE_CHROMEOS_COMPANION =
             "org.rstorrent.bootstrap.ENABLE_CHROMEOS_COMPANION"
