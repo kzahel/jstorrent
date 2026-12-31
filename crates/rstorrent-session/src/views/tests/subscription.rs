@@ -1,22 +1,27 @@
 //! Legacy queue, continuity, overflow, and diagnostic delivery behavior.
 
 use super::support::*;
+use crate::SubscriptionError;
+
+fn torrent_list_spec() -> SubscriptionSpec {
+    SubscriptionSpec {
+        selector: ViewSelector::TorrentList,
+        projection: ViewProjection::Summary,
+        delivery: DeliveryPolicy {
+            min_interval_millis: 0,
+            max_queue_bytes: 64 * 1024,
+        },
+        diagnostics: None,
+        catalog_page: None,
+    }
+}
 
 #[tokio::test]
 async fn torrent_progress_omits_unchanged_global_settings() {
     let mut durable = snapshot(0, 4);
     let hub = ViewHub::new(&durable).expect("hub");
     let subscription = hub
-        .subscribe(SubscriptionSpec {
-            selector: ViewSelector::TorrentList,
-            projection: ViewProjection::Summary,
-            delivery: DeliveryPolicy {
-                min_interval_millis: 0,
-                max_queue_bytes: 64 * 1024,
-            },
-            diagnostics: None,
-            catalog_page: None,
-        })
+        .subscribe(torrent_list_spec())
         .expect("torrent list subscription");
     subscription.next_update().await.expect("snapshot");
 
@@ -56,6 +61,77 @@ async fn torrent_progress_omits_unchanged_global_settings() {
         update.payload,
         ViewUpdatePayload::Patch {
             patch: ViewPatch::TorrentList { storage: None, client_settings: Some(settings), .. }
+        } if settings.configured == durable.client_settings
+    ));
+}
+
+#[tokio::test]
+async fn closed_piece_stream_does_not_block_storage_publication() {
+    let mut durable = snapshot(0, 4);
+    let hub = ViewHub::new(&durable).expect("hub");
+    let pieces = hub
+        .subscribe(piece_spec(4096))
+        .expect("earlier piece stream");
+    let list = hub
+        .subscribe(torrent_list_spec())
+        .expect("later torrent list");
+    list.next_update().await.expect("initial torrent list");
+    pieces.close();
+
+    let removed_torrent = durable.torrents.pop().expect("torrent to remove");
+    durable.revision = "1".to_owned();
+    durable.storage.show_add_options = false;
+    hub.replace_durable(&durable, &BTreeMap::new())
+        .expect("refresh after closing piece stream");
+
+    let update = tokio::time::timeout(Duration::from_secs(1), list.next_update())
+        .await
+        .expect("storage patch delivery timed out")
+        .expect("storage patch");
+    assert_eq!(update.revision, "1");
+    assert!(matches!(
+        update.payload,
+        ViewUpdatePayload::Patch {
+            patch: ViewPatch::TorrentList { removed, storage: Some(storage), .. }
+        } if removed == [removed_torrent.torrent_id] && storage == durable.storage
+    ));
+    assert_eq!(pieces.next_update().await, None);
+}
+
+#[tokio::test]
+async fn oversized_piece_snapshot_reports_error_and_publishes_settings() {
+    let mut durable = snapshot(0, 1_024);
+    let hub = ViewHub::new(&durable).expect("hub");
+    let _pieces = hub
+        .subscribe(piece_spec(4096))
+        .expect("bounded piece stream");
+    let verified = (0..1_024).step_by(2).collect::<Vec<_>>();
+    hub.record_pieces_durable(&durable.torrents[0].torrent_id, &verified, 1)
+        .expect("record fragmented pieces");
+    let list = hub
+        .subscribe(torrent_list_spec())
+        .expect("later torrent list");
+    list.next_update().await.expect("initial torrent list");
+
+    durable.revision = "2".to_owned();
+    durable.torrents[0].piece_count = 2_048;
+    durable.torrents[0].verified_piece_count = 512;
+    durable.client_settings.active_downloads = 7;
+    assert!(matches!(
+        hub.replace_durable(&durable, &BTreeMap::new()),
+        Err(SubscriptionError::SnapshotExceedsQueue { snapshot, maximum: 4096 })
+            if snapshot > 4096
+    ));
+
+    let update = tokio::time::timeout(Duration::from_secs(1), list.next_update())
+        .await
+        .expect("client settings patch delivery timed out")
+        .expect("client settings patch");
+    assert_eq!(update.revision, "2");
+    assert!(matches!(
+        update.payload,
+        ViewUpdatePayload::Patch {
+            patch: ViewPatch::TorrentList { client_settings: Some(settings), .. }
         } if settings.configured == durable.client_settings
     ));
 }
@@ -275,6 +351,62 @@ async fn overflow_requires_explicit_resync() {
         replacement.payload,
         ViewUpdatePayload::Snapshot { .. }
     ));
+}
+
+#[tokio::test]
+async fn overflow_can_resync_during_graceful_shutdown() {
+    let durable = snapshot(0, 100);
+    let torrent_id = &durable.torrents[0].torrent_id;
+    let hub = ViewHub::new(&durable).expect("hub");
+    let subscription = hub.subscribe(piece_spec(4096)).expect("piece stream");
+    subscription.next_update().await.expect("initial snapshot");
+
+    hub.close_subscription_admission();
+    assert!(matches!(
+        hub.subscribe(piece_spec(4096)),
+        Err(SubscriptionError::Closed)
+    ));
+    for piece_index in 0..100 {
+        hub.record_activity(
+            torrent_id,
+            TorrentActivity::PieceStarted {
+                piece_index,
+                piece_length: 16_384,
+                attempt: 1,
+            },
+        )
+        .expect("piece activity while shutting down");
+    }
+    hub.clear_piece_runtime(torrent_id)
+        .expect("clear active pieces during teardown");
+    let reset = tokio::time::timeout(Duration::from_secs(1), subscription.next_update())
+        .await
+        .expect("overflow reset delivery timed out")
+        .expect("overflow reset");
+    assert_eq!(
+        reset.payload,
+        ViewUpdatePayload::ResetRequired {
+            reason: ResetReason::QueueOverflow,
+        }
+    );
+    assert_eq!(subscription.stats().expect("queue stats").reset_count, 1);
+
+    subscription
+        .resync()
+        .expect("resync existing stream after admission closes");
+    hub.finish_subscriptions();
+    let update = subscription
+        .next_update()
+        .await
+        .expect("drain resync snapshot");
+    assert!(matches!(
+        update.payload,
+        ViewUpdatePayload::Snapshot {
+            snapshot: ViewSnapshot::PieceActivity { piece_count: 100, active, .. }
+        } if active.is_empty()
+    ));
+    assert_eq!(subscription.resync(), Err(SubscriptionError::Closed));
+    assert_eq!(subscription.next_update().await, None);
 }
 
 #[tokio::test]

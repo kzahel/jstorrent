@@ -1797,6 +1797,9 @@ impl HubState {
         let changed_client_settings = previous_client_settings
             .filter(|settings| *settings != &self.client_settings)
             .map(|_| &self.client_settings);
+        // The hub already holds the new state. Attempt every delivery before
+        // returning the first error so consumers can observe this transition.
+        let mut result = Ok(());
         self.subscribers.retain(|_, weak| weak.strong_count() != 0);
         let subscribers = self
             .subscribers
@@ -1804,49 +1807,60 @@ impl HubState {
             .filter_map(Weak::upgrade)
             .collect::<Vec<_>>();
         for subscriber in subscribers {
-            if projection_requires_snapshot(&subscriber.spec, previous, current) {
-                subscriber.enqueue_snapshot(revision, self.snapshot_for(&subscriber.spec))?;
-                continue;
-            }
-            let patch = patch_for(
+            let delivery = if projection_requires_snapshot(&subscriber.spec, previous, current) {
+                match subscriber.enqueue_snapshot(revision, self.snapshot_for(&subscriber.spec)) {
+                    Err(SubscriptionError::Closed) => Ok(()),
+                    delivery => delivery,
+                }
+            } else if let Some(patch) = patch_for(
                 &subscriber.spec,
                 previous,
                 current,
                 changed_storage,
                 changed_client_settings,
-            );
-            if let Some(patch) = patch {
-                subscriber.enqueue_patch(revision, patch)?;
-            }
+            ) {
+                subscriber.enqueue_patch(revision, patch)
+            } else {
+                continue;
+            };
+            result = result.and(delivery);
         }
         let view_sets = self.view_sets.values().cloned().collect::<Vec<_>>();
         for view_set in view_sets {
-            for spec in view_set.view_specs()? {
+            let specs = match view_set.view_specs() {
+                Ok(specs) => specs,
+                Err(error) => {
+                    result = result.and(Err(error.into()));
+                    continue;
+                }
+            };
+            for spec in specs {
                 let subscription = spec.subscription_spec(DEFAULT_VIEW_SET_QUEUE_BYTES);
-                if projection_requires_snapshot(&subscription, previous, current) {
+                let delivery = if projection_requires_snapshot(&subscription, previous, current) {
                     view_set.enqueue_snapshot(
                         spec.view_id(),
                         self.snapshot_for(&subscription),
                         revision,
-                    )?;
-                    continue;
-                }
-                if let Some(patch) = patch_for(
+                    )
+                } else if let Some(patch) = patch_for(
                     &subscription,
                     previous,
                     current,
                     changed_storage,
                     changed_client_settings,
                 ) {
-                    view_set.enqueue_patch(spec.view_id(), patch, revision)?;
-                }
+                    view_set.enqueue_patch(spec.view_id(), patch, revision)
+                } else {
+                    continue;
+                };
+                result = result.and(delivery.map_err(SubscriptionError::from));
             }
         }
         let index_changed = self.sync_library_index();
         if index_changed || library_progress_changed(previous, &self.torrents) {
-            self.publish_library(LibraryChange::Durable)?;
+            result = result.and(self.publish_library(LibraryChange::Durable));
         }
-        Ok(())
+        result
     }
 
     fn publish_disk_changes(
@@ -2253,9 +2267,6 @@ impl ViewSubscription {
         let hub = hub
             .lock()
             .map_err(|_| SubscriptionError::Internal("view hub lock is poisoned".to_owned()))?;
-        if hub.subscriptions_closed {
-            return Err(SubscriptionError::Closed);
-        }
         self.inner
             .replace_with_snapshot(hub.revision, hub.snapshot_for(&self.inner.spec))
     }
