@@ -106,9 +106,30 @@ class AndroidPresentationRepositoryTest {
     }
 
     @Test
+    fun aHeldRequestIsClearedOnlyByTheScreenThatMadeIt() = withFixture { fixture ->
+        val requests = PresentationRequests()
+        requests.presentTorrent("a", TorrentPresentation.FILES, "entry-1")
+        requests.presentTorrent("a", TorrentPresentation.FILES, "entry-2")
+        requests.clearTorrent("a", "entry-1")
+        requests.attach(fixture.repository)
+        assertEquals(4, fixture.client.calls)
+        // The replayed request keeps its owner.
+        requests.clearTorrent("a", "entry-1")
+        assertFalse(fixture.client.subscriptions.last().closed)
+        requests.clearTorrent("a", "entry-2")
+        assertTrue(fixture.client.subscriptions.last().closed)
+
+        val dismissed = PresentationRequests()
+        dismissed.presentCatalogPage("a", TorrentPresentation.FILES, 0U, "entry-3")
+        dismissed.clearTorrent("a", "entry-3")
+        dismissed.attach(fixture.repository)
+        assertEquals(4, fixture.client.calls)
+    }
+
+    @Test
     fun requestsDuringADataResetReachTheReplacementRepository() = withFixture { fixture ->
         val requests = PresentationRequests()
-        requests.attach(fixture.repository)
+        assertFalse(requests.attach(fixture.repository))
         requests.presentGlobal(GlobalPresentation.SPEED, SpeedRange.MINUTES2)
         requests.detach()
         fixture.closeRepository()
@@ -116,7 +137,8 @@ class AndroidPresentationRepositoryTest {
         assertEquals(4, fixture.client.calls)
 
         withFixture { replacement ->
-            requests.attach(replacement.repository)
+            // Reported as a replacement, so screens request their leases again.
+            assertTrue(requests.attach(replacement.repository))
             assertEquals(ViewSelector.SessionDht, replacement.client.specs.last().selector)
             requests.presentTorrent("fresh", TorrentPresentation.FILES)
             assertEquals(ViewSelector.Torrent("fresh"), replacement.client.specs.last().selector)
@@ -354,6 +376,67 @@ class AndroidPresentationRepositoryTest {
     }
 
     @Test
+    fun aFailedLibraryRefreshDropsItsCachedPage() = withFixture { fixture ->
+        val request = libraryRequest("show")
+        fun cachePage(stream: String) {
+            fixture.client.acquire = { FakeSubscription() }
+            fixture.repository.presentLibrary(request)
+            fixture.client.subscriptions.last().updates.trySend(
+                libraryPage(stream, libraryMediaItem(0U)),
+            )
+            fixture.repository.presentLibrary(null)
+            assertEquals(request, fixture.state.value.libraryMedia?.request)
+        }
+        val failure = AndroidClientException.Failure("refresh failed")
+
+        // The acquisition is rejected.
+        cachePage("stream-a")
+        fixture.client.acquire = { throw failure }
+        fixture.repository.presentLibrary(request)
+        assertNull(fixture.state.value.libraryMedia)
+
+        // Delivery fails before the first snapshot.
+        cachePage("stream-b")
+        fixture.repository.presentLibrary(request)
+        assertEquals(request, fixture.state.value.libraryMedia?.request)
+        fixture.client.subscriptions.last().updates.close(failure)
+        assertNull(fixture.state.value.libraryMedia)
+        assertEquals(listOf<Throwable>(failure, failure), fixture.errors)
+
+        // The stream ends without an error.
+        cachePage("stream-c")
+        fixture.client.acquire = { FakeSubscription(CompletableDeferred(Unit)) }
+        fixture.repository.presentLibrary(request)
+        assertNull(fixture.state.value.libraryMedia)
+
+        // It left the cache too: another query and back shows no old rows.
+        fixture.client.acquire = { FakeSubscription() }
+        fixture.repository.presentLibrary(libraryRequest("other"))
+        fixture.repository.presentLibrary(request)
+        assertNull(fixture.state.value.libraryMedia)
+        assertEquals(2, fixture.errors.size)
+    }
+
+    @Test
+    fun aSupersededLibraryFailureKeepsTheCachedPage() = withFixture { fixture ->
+        val request = libraryRequest("show")
+        fixture.repository.presentLibrary(request)
+        fixture.client.subscriptions.last().updates.trySend(
+            libraryPage("stream-a", libraryMediaItem(0U)),
+        )
+        val release = CompletableDeferred<Unit>()
+        fixture.client.acquire = {
+            release.await()
+            throw AndroidClientException.Failure("no longer wanted")
+        }
+        fixture.repository.presentLibrary(request)
+        fixture.repository.presentLibrary(null)
+        release.complete(Unit)
+        assertEquals(request, fixture.state.value.libraryMedia?.request)
+        assertTrue(fixture.errors.isEmpty())
+    }
+
+    @Test
     fun clearingALeftTorrentKeepsTheNewerOnePresented() = withFixture { fixture ->
         fixture.repository.presentTorrent("a", TorrentPresentation.FILES)
         val left = fixture.client.subscriptions.last()
@@ -369,6 +452,69 @@ class AndroidPresentationRepositoryTest {
         fixture.repository.clearTorrent("b")
         assertTrue(current.closed)
         assertEquals("c", fixture.state.value.selectedTorrent)
+    }
+
+    @Test
+    fun aLeavingScreenCannotClearANewerScreenOfTheSameTorrent() = withFixture { fixture ->
+        fixture.repository.presentTorrent("a", TorrentPresentation.FILES, "entry-1")
+        fixture.repository.presentTorrent("a", TorrentPresentation.FILES, "entry-2")
+        fixture.repository.clearTorrent("a", "entry-1")
+        assertFalse(fixture.client.subscriptions.last().closed)
+
+        // Paging keeps the lease with the screen that asked.
+        fixture.repository.presentCatalogPage("a", TorrentPresentation.FILES, 1_024U, "entry-2")
+        fixture.repository.clearTorrent("a", "entry-1")
+        fixture.repository.clearTorrent("b", "entry-2")
+        assertFalse(fixture.client.subscriptions.last().closed)
+        fixture.repository.clearTorrent("a", "entry-2")
+        assertTrue(fixture.client.subscriptions.last().closed)
+
+        // A caller without a token still clears by torrent.
+        fixture.repository.presentTorrent("a", TorrentPresentation.FILES, "entry-3")
+        fixture.repository.clearTorrent("a")
+        assertTrue(fixture.client.subscriptions.last().closed)
+        assertTrue(fixture.errors.isEmpty())
+    }
+
+    @Test
+    fun aRequestSupersededDuringTeardownNeverSubscribes() = withFixture { fixture ->
+        val teardown = CompletableDeferred<Unit>()
+        fixture.client.acquire = { FakeSubscription(teardown) }
+        fixture.repository.presentGlobal(GlobalPresentation.DHT)
+        fixture.client.acquire = { FakeSubscription() }
+        fixture.repository.presentGlobal(GlobalPresentation.SPEED)
+        fixture.repository.presentGlobal(GlobalPresentation.NONE)
+        teardown.complete(Unit)
+        assertEquals(4, fixture.client.calls)
+        assertTrue(fixture.client.subscriptions.last().closed)
+        assertTrue(fixture.errors.isEmpty())
+    }
+
+    @Test
+    fun closureDuringStartupSubscribesToNothingFurther() = withFixture { fixture ->
+        val release = CompletableDeferred<Unit>()
+        val client = FakeClient()
+        client.acquire = {
+            release.await()
+            FakeSubscription()
+        }
+        val repository =
+            AndroidPresentationRepository(
+                fixture.scope, MutableStateFlow(ProductState()), AtomicBoolean(),
+                onUpdate = { _, _, _ -> }, onError = { fixture.errors += it },
+                diagnosticsAlwaysActive = true,
+            )
+        runBlocking {
+            val starting = async(start = CoroutineStart.UNDISPATCHED) { repository.start(client) }
+            val closing = async(start = CoroutineStart.UNDISPATCHED) { repository.close() }
+            release.complete(Unit)
+            starting.await()
+            closing.await()
+        }
+        assertEquals(1, client.calls)
+        assertTrue(client.subscriptions.single().closed)
+        assertTrue(fixture.errors.isEmpty())
+        client.close()
     }
 
     @Test

@@ -28,16 +28,23 @@ internal class PresentationRequests {
     private var repository: AndroidPresentationRepository? = null
     private val held = LinkedHashMap<Kind, (AndroidPresentationRepository) -> Unit>()
     private var heldDetailTorrent: String? = null
+    private var heldDetailOwner: Any? = null
+    private var attachedBefore = false
 
-    fun attach(repository: AndroidPresentationRepository) {
+    /**
+     * Replays the held requests on [repository]. True when it replaces an
+     * earlier one, whose leases are gone and must be requested again.
+     */
+    fun attach(repository: AndroidPresentationRepository): Boolean =
         synchronized(ownership) {
             this.repository = repository
             val requests = held.values.toList()
             held.clear()
             heldDetailTorrent = null
+            heldDetailOwner = null
             requests.forEach { it(repository) }
+            attachedBefore.also { attachedBefore = true }
         }
-    }
 
     /** Holds later requests for the next repository. */
     fun detach() {
@@ -49,22 +56,36 @@ internal class PresentationRequests {
     fun presentTorrent(
         torrentId: String,
         presentation: TorrentPresentation,
-    ) = submit(Kind.DETAIL, torrentId) { it.presentTorrent(torrentId, presentation) }
+        ownerToken: Any? = null,
+    ) = submit(Kind.DETAIL, torrentId, ownerToken) {
+        it.presentTorrent(torrentId, presentation, ownerToken)
+    }
 
     fun presentCatalogPage(
         torrentId: String,
         presentation: TorrentPresentation,
         offset: UInt,
-    ) = submit(Kind.DETAIL, torrentId) { it.presentCatalogPage(torrentId, presentation, offset) }
+        ownerToken: Any? = null,
+    ) = submit(Kind.DETAIL, torrentId, ownerToken) {
+        it.presentCatalogPage(torrentId, presentation, offset, ownerToken)
+    }
 
-    fun clearTorrent(torrentId: String) {
+    /** Matches held requests as [AndroidPresentationRepository.clearTorrent] matches live ones. */
+    fun clearTorrent(
+        torrentId: String,
+        ownerToken: Any? = null,
+    ) {
         synchronized(ownership) {
             val current = repository
             if (current != null) {
-                current.clearTorrent(torrentId)
-            } else if (heldDetailTorrent == torrentId) {
+                current.clearTorrent(torrentId, ownerToken)
+            } else if (
+                heldDetailTorrent == torrentId &&
+                (ownerToken == null || ownerToken == heldDetailOwner)
+            ) {
                 held.remove(Kind.DETAIL)
                 heldDetailTorrent = null
+                heldDetailOwner = null
             }
         }
     }
@@ -100,6 +121,7 @@ internal class PresentationRequests {
     private fun submit(
         kind: Kind,
         detailTorrent: String? = null,
+        detailOwner: Any? = null,
         action: (AndroidPresentationRepository) -> Unit,
     ) {
         synchronized(ownership) {
@@ -111,7 +133,10 @@ internal class PresentationRequests {
             // Re-inserting keeps replay order equal to the latest request order.
             held.remove(kind)
             held[kind] = action
-            if (kind == Kind.DETAIL) heldDetailTorrent = detailTorrent
+            if (kind == Kind.DETAIL) {
+                heldDetailTorrent = detailTorrent
+                heldDetailOwner = detailOwner
+            }
         }
     }
 }

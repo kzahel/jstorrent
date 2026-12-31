@@ -98,10 +98,17 @@ internal class AndroidPresentationRepository(
     /** The torrent the latest detail request presents. */
     @Volatile private var detailTorrent: String? = null
 
+    /** The screen instance behind [detailTorrent], when it named itself. */
+    private var detailOwner: Any? = null
+
     /** The torrent whose `files` entry belongs to a detail lease. */
     @Volatile private var detailFilesTorrent: String? = null
 
-    /** Least recently used first; touched only in the library slot's transition. */
+    /**
+     * Least recently used first. The library transition touches it only while
+     * no library collector runs, and a failing collector only before it ends,
+     * so launch and join order every access.
+     */
     private val libraryPages = LinkedHashMap<LibraryMediaRequest, LibraryMediaViewState>()
 
     suspend fun start(client: AndroidApplicationClient) {
@@ -131,17 +138,31 @@ internal class AndroidPresentationRepository(
     fun presentTorrent(
         torrentId: String,
         presentation: TorrentPresentation,
+        ownerToken: Any? = null,
     ) {
-        presentDetail(torrentId, torrentSpecs(torrentId, presentation))
+        presentDetail(torrentId, ownerToken, torrentSpecs(torrentId, presentation))
     }
 
-    /** Releases the detail lease only while it still belongs to [torrentId]. */
-    fun clearTorrent(torrentId: String) {
+    /**
+     * Releases the detail lease only while it still belongs to [torrentId],
+     * and to [ownerToken] when given. The token tells two screens of one
+     * torrent apart; without it any presenter of the torrent matches.
+     */
+    fun clearTorrent(
+        torrentId: String,
+        ownerToken: Any? = null,
+    ) {
         request(
             detail,
             admit = {
                 // A screen leaves after its replacement has already presented.
-                (detailTorrent == torrentId).also { owned -> if (owned) detailTorrent = null }
+                val owned =
+                    detailTorrent == torrentId && (ownerToken == null || ownerToken == detailOwner)
+                if (owned) {
+                    detailTorrent = null
+                    detailOwner = null
+                }
+                owned
             },
         ) {
             detail.release()
@@ -154,6 +175,7 @@ internal class AndroidPresentationRepository(
         torrentId: String,
         presentation: TorrentPresentation,
         offset: UInt,
+        ownerToken: Any? = null,
     ) {
         require(
             presentation == TorrentPresentation.FILES ||
@@ -165,11 +187,12 @@ internal class AndroidPresentationRepository(
             } else {
                 ViewProjection.TRACKERS
             }
-        presentDetail(torrentId, listOf(catalogSpec(torrentId, projection, offset)))
+        presentDetail(torrentId, ownerToken, listOf(catalogSpec(torrentId, projection, offset)))
     }
 
     private fun presentDetail(
         torrentId: String,
+        ownerToken: Any?,
         specs: List<SubscriptionSpec>,
     ) {
         var selectionChanged = false
@@ -177,6 +200,7 @@ internal class AndroidPresentationRepository(
             detail,
             admit = {
                 detailTorrent = torrentId
+                detailOwner = ownerToken
                 selectionChanged = select(torrentId)
                 true
             },
@@ -240,16 +264,39 @@ internal class AndroidPresentationRepository(
             if (request == null) return@request
             // Never another request's page: a miss clears it.
             state.update { it.copy(libraryMedia = libraryPages[request]) }
-            acquire(library, epoch, listOf(libraryMediaSpec(request))) { current, update ->
-                val reduced = ProductStateReducer.reduce(current, update)
-                val page = reduced.libraryMedia
-                if (page == null || page.request == request) {
-                    reduced
-                } else {
-                    reduced.copy(libraryMedia = page.copy(request = request))
-                }
+            val dropPage = { if (isCurrent(library, epoch)) dropLibraryPage(request) }
+            try {
+                acquire(
+                    library,
+                    epoch,
+                    listOf(libraryMediaSpec(request)),
+                    onEnded = dropPage,
+                ) { current, update -> reduceLibrary(current, update, request) }
+            } catch (error: Throwable) {
+                dropPage()
+                throw error
             }
         }
+    }
+
+    private fun reduceLibrary(
+        current: ProductState,
+        update: ViewUpdate,
+        request: LibraryMediaRequest,
+    ): ProductState {
+        val reduced = ProductStateReducer.reduce(current, update)
+        val page = reduced.libraryMedia
+        return if (page == null || page.request == request) {
+            reduced
+        } else {
+            reduced.copy(libraryMedia = page.copy(request = request))
+        }
+    }
+
+    /** Without a lease nothing refreshes the page, so it must not look current. */
+    private fun dropLibraryPage(request: LibraryMediaRequest) {
+        libraryPages.remove(request)
+        state.update { if (it.libraryMedia?.request == request) it.copy(libraryMedia = null) else it }
     }
 
     private fun retainLibraryPage(page: LibraryMediaViewState) {
@@ -331,22 +378,28 @@ internal class AndroidPresentationRepository(
         }
     }
 
-    /** Requires the slot's transition. Stops early once a newer request exists. */
+    /**
+     * Requires the slot's transition. Stops early once a newer request exists.
+     * [onEnded] runs if delivery fails or ends before the lease is released.
+     */
     private suspend fun acquire(
         slot: Slot,
         epoch: Long,
         specs: List<SubscriptionSpec>,
         driveSaf: Boolean = false,
+        onEnded: () -> Unit = {},
         reduce: (ProductState, ViewUpdate) -> ProductState = ProductStateReducer::reduce,
     ) {
         try {
             for (spec in specs) {
+                // Teardown or an earlier member may have outlasted the request.
+                if (!isCurrent(slot, epoch)) return
                 val subscription = client.subscribe(spec)
                 if (!isCurrent(slot, epoch)) {
                     subscription.close()
                     return
                 }
-                slot.leases += collect(spec, subscription, driveSaf, reduce)
+                slot.leases += collect(spec, subscription, driveSaf, onEnded, reduce)
             }
         } catch (error: Throwable) {
             // Keep each acquisition owned immediately, including when a later
@@ -431,6 +484,7 @@ internal class AndroidPresentationRepository(
         spec: SubscriptionSpec,
         subscription: AndroidViewSubscription,
         driveSaf: Boolean,
+        onEnded: () -> Unit,
         reduce: (ProductState, ViewUpdate) -> ProductState,
     ): OwnedSubscription {
         val job =
@@ -458,12 +512,14 @@ internal class AndroidPresentationRepository(
                             subscription.resync()
                         }
                     }
+                    onEnded()
                 } catch (error: Throwable) {
                     if (
                         !stopped.get() &&
                             currentCoroutineContext().isActive &&
                             error !is CancellationException
                     ) {
+                        onEnded()
                         onError(error)
                     }
                 } finally {

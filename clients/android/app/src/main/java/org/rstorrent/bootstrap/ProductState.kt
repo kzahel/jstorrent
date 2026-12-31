@@ -252,6 +252,17 @@ data class ProductState(
     val diagnosticLocalEvicted: ULong = 0UL,
     val diagnosticResets: ULong = 0UL,
     internal val streams: Map<String, StreamPosition> = emptyMap(),
+    /**
+     * The highest revision any stream has delivered. Closing a stream must not
+     * lower it, or the next settings command would expect an older revision.
+     * Only replacing the whole state with the profile clears it.
+     */
+    internal val latestDurableRevision: String? = null,
+    /**
+     * Advances when a data reset attaches a new presentation repository.
+     * Leases do not survive that, so screens key their requests on it.
+     */
+    val presentationGeneration: Long = 0L,
 )
 
 data class ProductDataResetFailureState(
@@ -287,7 +298,10 @@ internal const val MAX_PRODUCT_DIAGNOSTICS = 512
 internal object ProductStateReducer {
     private val activePieceOrder = compareBy(ActivePiece::pieceIndex).thenBy(ActivePiece::attempt)
 
-    /** Forgets the position of a stream whose subscription has closed. */
+    /**
+     * Forgets the position of a stream whose subscription has closed, but not
+     * the durable revision it reached.
+     */
     fun retireStream(
         state: ProductState,
         streamId: String,
@@ -334,7 +348,19 @@ internal object ProductStateReducer {
                                 update.revision,
                             )
                     ),
+            latestDurableRevision = laterRevision(latestDurableRevision, update.revision),
         )
+
+    private fun laterRevision(
+        current: String?,
+        delivered: String,
+    ): String =
+        when {
+            // Most streams repeat one revision between durable changes.
+            current == null || current == delivered -> delivered
+            compareSettingsRevisions(current, delivered) >= 0 -> current
+            else -> delivered
+        }
 
     private fun applySnapshot(
         state: ProductState,

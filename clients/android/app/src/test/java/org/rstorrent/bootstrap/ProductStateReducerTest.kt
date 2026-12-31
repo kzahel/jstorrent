@@ -1311,6 +1311,37 @@ class ProductStateReducerTest {
     }
 
     @Test
+    fun retiringTheNewestStreamKeepsTheDurableRevision() {
+        fun deliver(
+            state: ProductState,
+            stream: String,
+            revision: String,
+        ) = ProductStateReducer.reduce(
+            state,
+            update("1", "0", revision, diagnosticsSnapshot(emptyList())).copy(streamId = stream),
+        )
+        assertEquals("0", ProductState().latestDurableRevision())
+        var state = deliver(ProductState(), "list", "9")
+        state = deliver(state, "detail", "10")
+        state = ProductStateReducer.retireStream(state, "detail")
+        assertEquals(setOf("list"), state.streams.keys)
+        assertEquals("10", state.latestDurableRevision())
+
+        // A slower stream cannot lower it, and a rejected update cannot raise it.
+        state = deliver(state, "rates", "8")
+        assertEquals("10", state.latestDurableRevision())
+        assertThrows(ViewContinuityException::class.java) {
+            ProductStateReducer.reduce(
+                state,
+                update("7", "99", "100", diagnosticsPatch(emptyList())).copy(streamId = "list"),
+            )
+        }
+        assertEquals("10", state.latestDurableRevision())
+        state = deliver(state, "list", "18446744073709551615")
+        assertEquals("18446744073709551615", state.latestDurableRevision())
+    }
+
+    @Test
     fun patchesWithoutRowChangesKeepRowIdentity() {
         val stream = Stream()
         stream.snapshot(

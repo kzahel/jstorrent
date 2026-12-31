@@ -681,7 +681,11 @@ class ProductEngineService : Service() {
             )
         presentationRepository.start(client)
         startupCheckpoint("presentation")
-        presentationRequests.attach(presentationRepository)
+        if (presentationRequests.attach(presentationRepository)) {
+            mutableState.update {
+                it.copy(presentationGeneration = it.presentationGeneration + 1L)
+            }
+        }
         reconcileSafRootRegistry()
         startupCheckpoint("root_registry")
         val storageRootHealthy = client.probeSafStorageRoots()
@@ -2644,6 +2648,28 @@ class ProductEngineService : Service() {
         }
     }
 
+    /**
+     * Rechecks the download folder's persisted grant, which Android settings
+     * can revoke while the app is away. Call it when the activity resumes.
+     */
+    fun refreshSafStorageState() {
+        // Startup and a data reset derive this state themselves.
+        if (!clientOpen || dataResetActive.get()) return
+        scope.launch {
+            try {
+                clientReady.await()
+                safRootMutation.withLock {
+                    if (clientOpen && !dataResetActive.get()) refreshSafRootState()
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                // A stop or reset may close the client under this read.
+                if (!stopped.get() && !dataResetActive.get()) reportError(error)
+            }
+        }
+    }
+
     private suspend fun refreshSafRootState() {
         val storage = client.safStorageSnapshot()
         defaultSafRootId = storage.defaultRoot
@@ -3797,10 +3823,11 @@ class ProductEngineService : Service() {
 
     private suspend fun closeClientForDataReset() {
         if (!clientOpen) return
+        // Before the first suspension: requests made during teardown wait for
+        // the replacement repository instead of reaching the closing one.
+        presentationRequests.detach()
         networkConvergenceJob?.cancelAndJoin()
         networkConvergenceJob = null
-        // Requests made from here on wait for the replacement repository.
-        presentationRequests.detach()
         if (::presentationRepository.isInitialized) presentationRepository.close()
         trackerEvidenceJob?.cancel()
         trackerEvidenceSubscription?.close()
@@ -3887,6 +3914,7 @@ class ProductEngineService : Service() {
                 sharePeerHintChoice = current.sharePeerHintChoice,
                 network = current.network,
                 notifications = current.notifications,
+                presentationGeneration = current.presentationGeneration,
             )
         }
     }
@@ -4364,20 +4392,29 @@ class ProductEngineService : Service() {
     fun presentTorrent(
         torrentId: String,
         presentation: TorrentPresentation,
+        ownerToken: Any? = null,
     ) {
-        presentationRequests.presentTorrent(torrentId, presentation)
+        presentationRequests.presentTorrent(torrentId, presentation, ownerToken)
     }
 
-    fun clearTorrentPresentation(torrentId: String) {
-        presentationRequests.clearTorrent(torrentId)
+    /**
+     * Pass the [ownerToken] the screen presented with, so a leaving screen
+     * cannot clear a newer screen of the same torrent.
+     */
+    fun clearTorrentPresentation(
+        torrentId: String,
+        ownerToken: Any? = null,
+    ) {
+        presentationRequests.clearTorrent(torrentId, ownerToken)
     }
 
     fun presentCatalogPage(
         torrentId: String,
         presentation: TorrentPresentation,
         offset: UInt,
+        ownerToken: Any? = null,
     ) {
-        presentationRequests.presentCatalogPage(torrentId, presentation, offset)
+        presentationRequests.presentCatalogPage(torrentId, presentation, offset, ownerToken)
     }
 
     fun presentPendingFileSelection(
