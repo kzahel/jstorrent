@@ -1,5 +1,12 @@
 # Implementation Tactical Docs
 
+- [406 — Android UI responsiveness and load-bearing presentation boundaries](406-android-ui-responsiveness.md)
+  fixes NavHost's 700 ms pop input hole (instant transitions everywhere),
+  decouples ViewHub subscriptions from the Rust service mutex, splits
+  monolithic ProductState into narrow off-main-thread UI slices, fixes
+  large-scale queue/diagnostics/rendering bottlenecks, and verifies against
+  synthetic extreme-scale workloads on Pixel 7a.
+
 - [405 — Store tests, tracker interop, and Android diagnostics](405-store-tests-tracker-and-android-diagnostics.md)
   groups store coverage, repairs HTTPS interop verification, and extracts
   Android engine diagnostics.
