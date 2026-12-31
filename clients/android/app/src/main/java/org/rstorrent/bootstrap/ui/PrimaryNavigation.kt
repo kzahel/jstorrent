@@ -27,9 +27,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.booleanResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import org.rstorrent.bootstrap.R
@@ -90,9 +91,12 @@ internal fun NavController.showPrimary(
     }
 }
 
+/** Windows at least this wide use a navigation rail instead of a bottom bar. */
+private val NAVIGATION_RAIL_MIN_WIDTH = 600.dp
+
 /**
  * The primary navigation around the screens: a bar below them at compact
- * widths, a rail beside them from 600 dp of available width, nothing when
+ * widths, a rail beside them from [NAVIGATION_RAIL_MIN_WIDTH], nothing when
  * [current] is null. Content placed at the bottom of [content] stays above the bar.
  */
 @Composable
@@ -101,7 +105,9 @@ internal fun PrimaryNavigationScaffold(
     onSelect: (PrimaryDestination) -> Unit,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val rail = booleanResource(R.bool.use_primary_navigation_rail)
+    // Use the live Compose window width so resizing across 600 dp on ChromeOS
+    // or split-screen swaps bar and rail in place without recreating MainActivity.
+    val rail = LocalWindowInfo.current.containerDpSize.width >= NAVIGATION_RAIL_MIN_WIDTH
     // The bar or rail pads these insets, so the screens must not pad them again.
     val padded =
         when {
