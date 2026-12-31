@@ -231,6 +231,13 @@ data class ProductState(
         SettingsDraftState(),
     val pieces: Map<String, PieceActivityState> = emptyMap(),
     val files: Map<String, FileCatalogViewState> = emptyMap(),
+    /**
+     * The leased page of the pending file selection. It is separate from
+     * [files], which a detail screen may hold at another page. Until every
+     * reader uses this field, the page is also mirrored into [files] for a
+     * torrent whose files no detail screen leases.
+     */
+    val pendingSelectionFiles: Map<String, FileCatalogViewState> = emptyMap(),
     val media: Map<String, MediaCatalogViewState> = emptyMap(),
     val libraryMedia: LibraryMediaViewState? = null,
     val trackers: Map<String, TrackerCatalogViewState> = emptyMap(),
@@ -274,7 +281,19 @@ internal class ViewContinuityException(message: String) : Exception(message)
 
 internal class ViewResetRequiredException : Exception("view stream requires a snapshot")
 
+/** Diagnostic events kept for the Logs screen. */
+internal const val MAX_PRODUCT_DIAGNOSTICS = 512
+
 internal object ProductStateReducer {
+    private val activePieceOrder = compareBy(ActivePiece::pieceIndex).thenBy(ActivePiece::attempt)
+
+    /** Forgets the position of a stream whose subscription has closed. */
+    fun retireStream(
+        state: ProductState,
+        streamId: String,
+    ): ProductState =
+        if (streamId in state.streams) state.copy(streams = state.streams - streamId) else state
+
     fun reduce(
         state: ProductState,
         update: ViewUpdate,
@@ -384,7 +403,7 @@ internal object ProductStateReducer {
                                         snapshot.torrentId,
                                         snapshot.pieceCount,
                                         snapshot.verified,
-                                        snapshot.active,
+                                        snapshot.active.sortedWith(activePieceOrder),
                                     )
                             ),
                 )
@@ -464,14 +483,16 @@ internal object ProductStateReducer {
                             snapshot.groups,
                         ),
                 )
-            is ViewSnapshot.Diagnostics ->
+            is ViewSnapshot.Diagnostics -> {
+                val events = orderedDiagnostics(snapshot.events)
+                val retained = events.takeLast(MAX_PRODUCT_DIAGNOSTICS)
                 state.copy(
-                    diagnostics = snapshot.events.takeLast(512),
+                    diagnostics = retained,
                     diagnosticSourceEvicted = snapshot.retention.sourceEvictedCount,
                     diagnosticLocalEvicted =
-                        state.diagnosticLocalEvicted +
-                            (snapshot.events.size - 512).coerceAtLeast(0).toULong(),
+                        state.diagnosticLocalEvicted + (events.size - retained.size).toULong(),
                 )
+            }
         }
 
     private fun applyPatch(
@@ -481,17 +502,19 @@ internal object ProductStateReducer {
     ): ProductState =
         when (patch) {
             is ViewPatch.TorrentList -> {
-                val torrents = state.torrents.toMutableMap()
-                patch.removed.forEach(torrents::remove)
-                patch.upsert.forEach { torrents[it.torrentId] = it }
-                patch.updates.forEach { update ->
-                    val current =
-                        torrents[update.torrentId]
-                            ?: throw ViewContinuityException(
-                                "torrent update has no existing row ${update.torrentId}",
-                            )
-                    torrents[update.torrentId] = applyTorrentUpdate(current, update)
-                }
+                val torrents =
+                    state.torrents.patched(patch.removed, patch.upsert, patch.updates) { torrents ->
+                        patch.removed.forEach(torrents::remove)
+                        patch.upsert.forEach { torrents[it.torrentId] = it }
+                        patch.updates.forEach { update ->
+                            val current =
+                                torrents[update.torrentId]
+                                    ?: throw ViewContinuityException(
+                                        "torrent update has no existing row ${update.torrentId}",
+                                    )
+                            torrents[update.torrentId] = applyTorrentUpdate(current, update)
+                        }
+                    }
                 val configured = patch.clientSettings?.configured
                 val clientDraft =
                     if (configured == null) {
@@ -568,55 +591,62 @@ internal object ProductStateReducer {
                 state.copy(preparations = preparations)
             }
             is ViewPatch.PieceActivity -> {
-                var verified = state.pieces[patch.torrentId]?.verified.orEmpty()
-                patch.cleared.forEach { verified = removeRange(verified, it) }
-                patch.verified.forEach { verified = insertRange(verified, it) }
-                val active =
-                    state.pieces[patch.torrentId]
-                        ?.active
-                        .orEmpty()
-                        .associateByTo(mutableMapOf(), ActivePiece::pieceId)
-                patch.activeRemoved.forEach(active::remove)
-                patch.activeUpsert.forEach { active[it.pieceId] = it }
-                patch.activeUpdates.forEach { update ->
-                    val current =
-                        active[update.pieceId]
-                            ?: throw ViewContinuityException("active piece update has no row")
-                    active[update.pieceId] = applyActivePieceUpdate(current, update)
+                val current = state.pieces[patch.torrentId]
+                val verified =
+                    unionRanges(
+                        subtractRanges(current?.verified.orEmpty(), patch.cleared),
+                        patch.verified,
+                    )
+                val active = patchActivePieces(current?.active.orEmpty(), patch)
+                if (
+                    current != null &&
+                    current.pieceCount == patch.pieceCount &&
+                    current.verified === verified &&
+                    current.active === active
+                ) {
+                    state
+                } else {
+                    state.copy(
+                        pieces =
+                            state.pieces +
+                                (
+                                    patch.torrentId to
+                                        PieceActivityState(
+                                            patch.torrentId,
+                                            patch.pieceCount,
+                                            verified,
+                                            active,
+                                        )
+                                ),
+                    )
                 }
-                state.copy(
-                    pieces =
-                        state.pieces +
-                            (
-                                patch.torrentId to
-                                    PieceActivityState(
-                                        patch.torrentId,
-                                        patch.pieceCount,
-                                        verified,
-                                        active.values.sortedWith(
-                                            compareBy(ActivePiece::pieceIndex)
-                                                .thenBy(ActivePiece::attempt),
-                                        ),
-                                    )
-                            ),
-                )
             }
             is ViewPatch.Peers -> {
-                val peers = state.peers[patch.torrentId].orEmpty().toMutableMap()
-                patch.removed.forEach(peers::remove)
-                patch.upsert.forEach { peers[it.connectionId] = it }
-                patch.updates.forEach { update ->
-                    val current =
-                        peers[update.connectionId]
-                            ?: throw ViewContinuityException("peer update has no row")
-                    peers[update.connectionId] = applyPeerUpdate(current, update)
+                val current = state.peers[patch.torrentId]
+                val peers =
+                    current.orEmpty().patched(patch.removed, patch.upsert, patch.updates) { peers ->
+                        patch.removed.forEach(peers::remove)
+                        patch.upsert.forEach { peers[it.connectionId] = it }
+                        patch.updates.forEach { update ->
+                            val row =
+                                peers[update.connectionId]
+                                    ?: throw ViewContinuityException("peer update has no row")
+                            peers[update.connectionId] = applyPeerUpdate(row, update)
+                        }
+                    }
+                if (peers === current) {
+                    state
+                } else {
+                    state.copy(peers = state.peers + (patch.torrentId to peers))
                 }
-                state.copy(peers = state.peers + (patch.torrentId to peers))
             }
             is ViewPatch.Swarm -> {
-                val peers = state.swarms[patch.torrentId]?.peers.orEmpty().toMutableMap()
-                patch.removed.forEach(peers::remove)
-                patch.upsert.forEach { peers[it.peerRecordId] = it }
+                val peers =
+                    state.swarms[patch.torrentId]?.peers.orEmpty()
+                        .patched(patch.removed, patch.upsert) { peers ->
+                            patch.removed.forEach(peers::remove)
+                            patch.upsert.forEach { peers[it.peerRecordId] = it }
+                        }
                 state.copy(
                     swarms =
                         state.swarms +
@@ -633,9 +663,11 @@ internal object ProductStateReducer {
                 )
             }
             is ViewPatch.SessionDisk -> {
-                val pieces = state.disk?.pieces.orEmpty().toMutableMap()
-                patch.removed.forEach(pieces::remove)
-                patch.upsert.forEach { pieces[it.rowId] = it }
+                val pieces =
+                    state.disk?.pieces.orEmpty().patched(patch.removed, patch.upsert) { pieces ->
+                        patch.removed.forEach(pieces::remove)
+                        patch.upsert.forEach { pieces[it.rowId] = it }
+                    }
                 state.copy(disk = DiskViewState(patch.pipeline, pieces))
             }
             is ViewPatch.SessionDht -> state.copy(dht = patch.inspection)
@@ -650,32 +682,50 @@ internal object ProductStateReducer {
                 )
             is ViewPatch.Files -> {
                 val current = state.files[patch.torrentId] ?: return state
-                val files = current.files.toMutableMap()
-                patch.removed.forEach(files::remove)
-                patch.upsert.forEach { files[it.fileId] = it }
-                patch.updates.forEach { update ->
-                    val file =
-                        files[update.fileId]
-                            ?: throw ViewContinuityException("file update has no row")
-                    files[update.fileId] = applyFileUpdate(file, update)
+                val files =
+                    current.files.patched(patch.removed, patch.upsert, patch.updates) { files ->
+                        patch.removed.forEach(files::remove)
+                        patch.upsert.forEach { files[it.fileId] = it }
+                        patch.updates.forEach { update ->
+                            val file =
+                                files[update.fileId]
+                                    ?: throw ViewContinuityException("file update has no row")
+                            files[update.fileId] = applyFileUpdate(file, update)
+                        }
+                    }
+                if (files === current.files) {
+                    state
+                } else {
+                    state.copy(files = state.files + (patch.torrentId to current.copy(files = files)))
                 }
-                state.copy(files = state.files + (patch.torrentId to current.copy(files = files)))
             }
             is ViewPatch.Media -> {
                 val current = state.media[patch.torrentId] ?: return state
-                val items = current.items.toMutableMap()
-                patch.removed.forEach(items::remove)
-                patch.upsert.forEach { items[it.mediaId] = it }
-                state.copy(media = state.media + (patch.torrentId to current.copy(items = items)))
+                val items =
+                    current.items.patched(patch.removed, patch.upsert) { items ->
+                        patch.removed.forEach(items::remove)
+                        patch.upsert.forEach { items[it.mediaId] = it }
+                    }
+                if (items === current.items) {
+                    state
+                } else {
+                    state.copy(media = state.media + (patch.torrentId to current.copy(items = items)))
+                }
             }
             is ViewPatch.Trackers -> {
                 val current = state.trackers[patch.torrentId] ?: return state
-                val trackers = current.trackers.toMutableMap()
-                patch.removed.forEach(trackers::remove)
-                patch.upsert.forEach { trackers[it.trackerId] = it }
-                state.copy(
-                    trackers = state.trackers + (patch.torrentId to current.copy(trackers = trackers)),
-                )
+                val trackers =
+                    current.trackers.patched(patch.removed, patch.upsert) { trackers ->
+                        patch.removed.forEach(trackers::remove)
+                        patch.upsert.forEach { trackers[it.trackerId] = it }
+                    }
+                if (trackers === current.trackers) {
+                    state
+                } else {
+                    state.copy(
+                        trackers = state.trackers + (patch.torrentId to current.copy(trackers = trackers)),
+                    )
+                }
             }
             is ViewPatch.LibraryMedia -> {
                 val current = state.libraryMedia ?: return state
@@ -693,17 +743,11 @@ internal object ProductStateReducer {
                 state.copy(libraryMedia = current.copy(items = items))
             }
             is ViewPatch.Diagnostics -> {
-                val events =
-                    (state.diagnostics + patch.events)
-                        .associateBy(DiagnosticEvent::sequence)
-                        .values
-                        .sortedBy { it.sequence.toULong() }
-                val retained = events.takeLast(512)
+                val merged = mergeDiagnostics(state.diagnostics, orderedDiagnostics(patch.events))
                 state.copy(
-                    diagnostics = retained,
+                    diagnostics = merged.events,
                     diagnosticSourceEvicted = patch.retention.sourceEvictedCount,
-                    diagnosticLocalEvicted =
-                        state.diagnosticLocalEvicted + (events.size - retained.size).toULong(),
+                    diagnosticLocalEvicted = state.diagnosticLocalEvicted + merged.evicted.toULong(),
                 )
             }
         }
@@ -712,8 +756,116 @@ internal object ProductStateReducer {
         fields: List<Any>,
         label: String,
     ) {
-        if (fields.isEmpty() || fields.map { it::class }.toSet().size != fields.size) {
+        // Pairwise, so an ordinary one- to three-field update allocates nothing.
+        // A repeat appears within the number of field types, which bounds it.
+        var unique = fields.isNotEmpty()
+        var index = 1
+        while (unique && index < fields.size) {
+            val type = fields[index].javaClass
+            for (earlier in 0 until index) {
+                if (fields[earlier].javaClass === type) unique = false
+            }
+            index++
+        }
+        if (!unique) {
             throw ViewContinuityException("$label update has empty or duplicate fields")
+        }
+    }
+
+    /** Copies the rows only when the patch changes some, keeping identity otherwise. */
+    private inline fun <V> Map<String, V>.patched(
+        vararg changes: List<Any>,
+        apply: (MutableMap<String, V>) -> Unit,
+    ): Map<String, V> =
+        if (changes.all(List<Any>::isEmpty)) this else toMutableMap().also(apply)
+
+    private class MergedDiagnostics(
+        val events: List<DiagnosticEvent>,
+        val evicted: Int,
+    )
+
+    /** Strictly ascending by sequence; the last event of a repeated sequence wins. */
+    private fun orderedDiagnostics(events: List<DiagnosticEvent>): List<DiagnosticEvent> {
+        var ascending = true
+        for (index in 1 until events.size) {
+            if (events[index - 1].sequence.toULong() >= events[index].sequence.toULong()) {
+                ascending = false
+                break
+            }
+        }
+        if (ascending) return events
+        return events
+            .associateBy(DiagnosticEvent::sequence)
+            .values
+            .sortedBy { it.sequence.toULong() }
+    }
+
+    /**
+     * Merges two ordered event lists and keeps the newest
+     * [MAX_PRODUCT_DIAGNOSTICS]. An event in [added] replaces its retained
+     * predecessor. New events normally follow every retained one, so the
+     * common case is a bounded append.
+     */
+    private fun mergeDiagnostics(
+        retained: List<DiagnosticEvent>,
+        added: List<DiagnosticEvent>,
+    ): MergedDiagnostics {
+        if (added.isEmpty()) return MergedDiagnostics(retained, 0)
+        val firstAdded = added.first().sequence.toULong()
+        // Everything before the split precedes the patch and needs no compare.
+        var split = retained.size
+        while (split > 0 && retained[split - 1].sequence.toULong() >= firstAdded) split--
+
+        val tail =
+            if (split == retained.size) {
+                added
+            } else {
+                buildList(retained.size - split + added.size) {
+                    var left = split
+                    var right = 0
+                    while (left < retained.size && right < added.size) {
+                        val old = retained[left].sequence.toULong()
+                        val new = added[right].sequence.toULong()
+                        if (old < new) {
+                            add(retained[left++])
+                        } else {
+                            if (old == new) left++
+                            add(added[right++])
+                        }
+                    }
+                    addAll(retained.subList(left, retained.size))
+                    addAll(added.subList(right, added.size))
+                }
+            }
+        val total = split + tail.size
+        val keptHead = (MAX_PRODUCT_DIAGNOSTICS - tail.size).coerceIn(0, split)
+        val events = ArrayList<DiagnosticEvent>(minOf(total, MAX_PRODUCT_DIAGNOSTICS))
+        events.addAll(retained.subList(split - keptHead, split))
+        events.addAll(tail.takeLast(MAX_PRODUCT_DIAGNOSTICS))
+        return MergedDiagnostics(events, total - events.size)
+    }
+
+    private fun patchActivePieces(
+        current: List<ActivePiece>,
+        patch: ViewPatch.PieceActivity,
+    ): List<ActivePiece> {
+        val rowsChange = patch.activeRemoved.isNotEmpty() || patch.activeUpsert.isNotEmpty()
+        if (!rowsChange && patch.activeUpdates.isEmpty()) return current
+        val active = current.associateByTo(LinkedHashMap(), ActivePiece::pieceId)
+        patch.activeRemoved.forEach(active::remove)
+        patch.activeUpsert.forEach { active[it.pieceId] = it }
+        patch.activeUpdates.forEach { update ->
+            val piece =
+                active[update.pieceId]
+                    ?: throw ViewContinuityException("active piece update has no row")
+            active[update.pieceId] = applyActivePieceUpdate(piece, update)
+        }
+        // Field updates never change a piece's index or attempt, and a linked
+        // map keeps replaced rows in place, so only new rows need ordering.
+        return if (patch.activeUpsert.isEmpty()) {
+            active.values.toList()
+        } else {
+            active.values.sortedWith(activePieceOrder)
         }
     }
 
@@ -956,55 +1108,83 @@ internal object ProductStateReducer {
         )
     }
 
-    private fun insertRange(
-        ranges: List<IndexRange>,
-        inserted: IndexRange,
-    ): List<IndexRange> {
-        val output = mutableListOf<IndexRange>()
-        var start = inserted.start
-        var end = inserted.endExclusive
-        var placed = false
-        for (range in ranges) {
-            when {
-                range.endExclusive < start -> output += range
-                end < range.start -> {
-                    if (!placed) {
-                        output += IndexRange(start, end)
-                        placed = true
-                    }
-                    output += range
-                }
-                else -> {
-                    start = minOf(start, range.start)
-                    end = maxOf(end, range.endExclusive)
-                }
+    /** Sorted, disjoint and non-adjacent. Returns [ranges] when it already is. */
+    private fun canonicalRanges(ranges: List<IndexRange>): List<IndexRange> {
+        var canonical = true
+        for (index in ranges.indices) {
+            val range = ranges[index]
+            if (
+                range.start >= range.endExclusive ||
+                (index > 0 && ranges[index - 1].endExclusive >= range.start)
+            ) {
+                canonical = false
+                break
             }
         }
-        if (!placed) output += IndexRange(start, end)
+        if (canonical) return ranges
+        val output = ArrayList<IndexRange>(ranges.size)
+        ranges
+            .filter { it.start < it.endExclusive }
+            .sortedBy(IndexRange::start)
+            .forEach { output.appendRange(it) }
         return output
     }
 
-    private fun removeRange(
+    /** Appends a range that starts at or after the last one, joining it if they touch. */
+    private fun MutableList<IndexRange>.appendRange(range: IndexRange) {
+        val last = lastOrNull()
+        if (last == null || last.endExclusive < range.start) {
+            add(range)
+        } else if (last.endExclusive < range.endExclusive) {
+            this[lastIndex] = IndexRange(last.start, range.endExclusive)
+        }
+    }
+
+    /** One pass over both lists; [ranges] itself when nothing is inserted. */
+    private fun unionRanges(
         ranges: List<IndexRange>,
-        removed: IndexRange,
-    ): List<IndexRange> =
-        buildList {
-            for (range in ranges) {
-                if (
-                    range.endExclusive <= removed.start ||
-                    range.start >= removed.endExclusive
-                ) {
-                    add(range)
-                    continue
-                }
-                if (range.start < removed.start) {
-                    add(IndexRange(range.start, removed.start))
-                }
-                if (range.endExclusive > removed.endExclusive) {
-                    add(IndexRange(removed.endExclusive, range.endExclusive))
-                }
+        inserted: List<IndexRange>,
+    ): List<IndexRange> {
+        val added = canonicalRanges(inserted)
+        if (added.isEmpty()) return ranges
+        val output = ArrayList<IndexRange>(ranges.size + added.size)
+        var left = 0
+        var right = 0
+        while (left < ranges.size || right < added.size) {
+            val takeLeft =
+                right == added.size ||
+                    (left < ranges.size && ranges[left].start <= added[right].start)
+            output.appendRange(if (takeLeft) ranges[left++] else added[right++])
+        }
+        return output
+    }
+
+    /** One pass over both lists; [ranges] itself when nothing is removed. */
+    private fun subtractRanges(
+        ranges: List<IndexRange>,
+        removed: List<IndexRange>,
+    ): List<IndexRange> {
+        val cleared = canonicalRanges(removed)
+        if (cleared.isEmpty() || ranges.isEmpty()) return ranges
+        val output = ArrayList<IndexRange>(ranges.size + cleared.size)
+        var next = 0
+        for (range in ranges) {
+            while (next < cleared.size && cleared[next].endExclusive <= range.start) next++
+            var start = range.start
+            var hole = next
+            while (hole < cleared.size && cleared[hole].start < range.endExclusive) {
+                if (start < cleared[hole].start) output += IndexRange(start, cleared[hole].start)
+                start = maxOf(start, cleared[hole].endExclusive)
+                hole++
+            }
+            if (start == range.start) {
+                output += range
+            } else if (start < range.endExclusive) {
+                output += IndexRange(start, range.endExclusive)
             }
         }
+        return output
+    }
 }
 
 /** Startup has not established folder health; do not offer repair yet. */
