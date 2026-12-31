@@ -1,5 +1,12 @@
 # Android Changelog
 
+## [1.0.42]
+
+- Make screen, tab, and back transitions instant and keep large torrent, file, peer, and log lists responsive.
+- Speed up cold startup and first-session navigation with compiled Android Baseline Profiles and Compose 1.10.
+- Fix a crash when Android delivers manifest broadcasts with an app language selected.
+- Fix service startup and teardown races across data reset, external intake, and storage roots, and include native crash build IDs.
+
 ## [1.0.41]
 
 - Fix crashes when Android refuses a background service start or ends its allowed background time.
