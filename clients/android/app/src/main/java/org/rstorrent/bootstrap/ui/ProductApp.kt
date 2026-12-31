@@ -60,6 +60,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
@@ -67,15 +68,14 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
-import androidx.compose.material3.rememberSwipeToDismissBoxState
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -96,6 +96,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -300,7 +301,7 @@ fun ProductApp(
         LaunchedEffect(state.externalIntakeNotice?.sequence, externalIntakeNotice) {
             externalIntakeNotice?.let { snackbar.showSnackbar(it) }
         }
-        val resources = LocalContext.current.resources
+        val resources = LocalResources.current
         val restoreLabel = stringResource(R.string.action_restore)
         LaunchedEffect(state.alreadyPresentNotice?.sequence) {
             val notice = state.alreadyPresentNotice ?: return@LaunchedEffect
@@ -1206,7 +1207,7 @@ private fun TorrentsRoute(
     model: ProductUiModel,
     host: ProductAppHost,
 ) {
-    val resources = LocalContext.current.resources
+    val resources = LocalResources.current
     val undoLabel = stringResource(R.string.action_undo)
     val privateMagnetCopied = stringResource(R.string.copied_private_magnet)
     val share = rememberShareFlow(model) { host.onMessage(it) }
@@ -2415,7 +2416,11 @@ private fun TorrentDetailScreen(
             if (torrent?.archived == true) {
                 ArchivedBanner(onRestore)
             }
-            ScrollableTabRow(selectedTabIndex = pager.currentPage, edgePadding = 8.dp) {
+            SecondaryScrollableTabRow(
+                selectedTabIndex = pager.currentPage,
+                contentColor = TabRowDefaults.primaryContentColor,
+                edgePadding = 8.dp,
+            ) {
                 TorrentDetailTab.entries.forEachIndexed { index, tab ->
                     Tab(
                         selected = pager.currentPage == index,
@@ -3160,14 +3165,11 @@ private fun RemoveDialog(
 @Composable
 private fun SwipeableSnackbar(data: SnackbarData) {
     key(data) {
-        val dismissState =
-            rememberSwipeToDismissBoxState(
-                confirmValueChange = { value ->
-                    if (value != SwipeToDismissBoxValue.Settled) data.dismiss()
-                    true
-                },
-            )
-        SwipeToDismissBox(state = dismissState, backgroundContent = {}) {
+        SwipeToDismissBox(
+            state = rememberSwipeToDismissBoxState(),
+            backgroundContent = {},
+            onDismiss = { data.dismiss() },
+        ) {
             Snackbar(data)
         }
     }

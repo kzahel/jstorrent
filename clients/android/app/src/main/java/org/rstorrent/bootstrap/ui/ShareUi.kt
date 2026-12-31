@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -87,6 +88,7 @@ internal fun rememberShareFlow(
     onMessage: (String) -> Unit,
 ): (ShareLinkRequest, ShareMode) -> Unit {
     val context = LocalContext.current
+    val resources by rememberUpdatedState(LocalResources.current)
     val currentOnMessage by rememberUpdatedState(onMessage)
     var prompt by remember { mutableStateOf<Pair<ShareLinkRequest, ShareMode>?>(null) }
     var panel by remember { mutableStateOf<ShareLinkExport?>(null) }
@@ -95,12 +97,12 @@ internal fun rememberShareFlow(
         export: ShareLinkExport,
         mode: ShareMode,
     ) {
-        val notice = shareLinkNoticeRes(export)?.let(context::getString)
+        val notice = shareLinkNoticeRes(export)?.let(resources::getString)
         when (mode) {
             ShareMode.COPY -> {
                 copyShareLinkText(context, export.link)
                 // Android confirms the clipboard write itself; only add news.
-                notice?.let { currentOnMessage(context.getString(R.string.share_link_copied_notice, it)) }
+                notice?.let { currentOnMessage(resources.getString(R.string.share_link_copied_notice, it)) }
             }
             ShareMode.SEND -> {
                 launchShareChooser(context, export)

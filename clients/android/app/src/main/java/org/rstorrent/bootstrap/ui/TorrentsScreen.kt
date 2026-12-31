@@ -66,10 +66,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.TopAppBar
@@ -279,7 +281,11 @@ internal fun TorrentsScreen(
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            ScrollableTabRow(selectedTabIndex = filter.ordinal, edgePadding = 12.dp) {
+            SecondaryScrollableTabRow(
+                selectedTabIndex = filter.ordinal,
+                contentColor = TabRowDefaults.primaryContentColor,
+                edgePadding = 12.dp,
+            ) {
                 TorrentFilter.entries.forEach { candidate ->
                     Tab(
                         selected = candidate == filter,
@@ -809,7 +815,7 @@ internal fun SelectionTopBar(
         title = { Text(pluralStringResource(R.plurals.library_selected_count, count, count)) },
         actions = {
             TooltipBox(
-                positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
                 tooltip = { PlainTooltip { Text(toggleLabel) } },
                 state = rememberTooltipState(),
             ) {

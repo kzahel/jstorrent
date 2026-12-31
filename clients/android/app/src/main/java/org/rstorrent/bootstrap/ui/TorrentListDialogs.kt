@@ -12,7 +12,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.rstorrent.bootstrap.R
@@ -51,9 +52,10 @@ internal fun TorrentAddSummaryDialog(
     summary: TorrentAddSummary,
     onDismiss: () -> Unit,
 ) {
-    val resources = LocalContext.current.resources
+    val resources = LocalResources.current
+    val locales = LocalConfiguration.current.locales
     val lines =
-        remember(summary, resources) {
+        remember(summary, resources, locales) {
             torrentAddSummaryLines(summary, ResourceTorrentAddSummaryText(resources))
         }
     AlertDialog(

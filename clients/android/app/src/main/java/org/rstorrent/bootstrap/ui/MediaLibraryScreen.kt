@@ -52,11 +52,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -300,7 +301,11 @@ internal fun MediaLibraryScreen(
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             if (browse.group == null) {
-                ScrollableTabRow(selectedTabIndex = browse.preset.ordinal, edgePadding = 12.dp) {
+                SecondaryScrollableTabRow(
+                    selectedTabIndex = browse.preset.ordinal,
+                    contentColor = TabRowDefaults.primaryContentColor,
+                    edgePadding = 12.dp,
+                ) {
                     LibraryPreset.entries.forEach { preset ->
                         Tab(
                             selected = preset == browse.preset,
