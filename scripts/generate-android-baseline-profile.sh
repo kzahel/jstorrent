@@ -75,8 +75,19 @@ def error_details(error):
 
 
 def profile_broadcast(action, result_code, *args):
+    # Android 15+ ignores broadcasts to freshly installed stopped packages even
+    # with --include-stopped-packages until stopped state is cleared or launched.
+    try:
+        adb("shell", "am", "set-stopped-state", package, "false")
+    except subprocess.SubprocessError:
+        pass
     response = adb("shell", "am", "broadcast", "--include-stopped-packages", "-n", installer,
                    "-a", f"androidx.profileinstaller.action.{action}", *args)
+    if f"result={result_code}" not in response and "result=0" in response:
+        adb("shell", "am", "start", "-W", "-n", f"{package}/org.rstorrent.bootstrap.MainActivity")
+        time.sleep(1)
+        response = adb("shell", "am", "broadcast", "--include-stopped-packages", "-n", installer,
+                       "-a", f"androidx.profileinstaller.action.{action}", *args)
     if f"result={result_code}" not in response:
         raise RuntimeError(f"ProfileInstaller {action} failed: {response}")
 

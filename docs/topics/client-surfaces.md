@@ -1,5 +1,21 @@
 # Client Surfaces
 
+Tactical [407](../tactical/407-android-compose-1-10-decomposition-and-baseline-profiles.md)
+upgrades Android to `compose-bom:2026.01.01` (Compose 1.10.2 / Material3 1.4.0)
+with live `LocalWindowInfo` 600 dp rail/bar switching, decomposes
+`MainActivity.kt` (1,662 → 278 lines) and `ProductEngineService.kt` (5,504 →
+1,324 lines, identical public/protected ABI) into plain domain collaborators,
+fixes `RstorrentApplication` so `baseContext` remains `ContextImpl` for
+manifest `BroadcastReceiver`s while preserving localized resources, and ships
+generated Android Baseline Profiles (`profileinstaller:1.4.1`, 17,749 captured
+HRF rules compiling to 8,114 B `baseline.prof` + 1,126 B `baseline.profm`,
+validated in release APK/AAB checks). On physical Pixel 7a with a minified
+non-debuggable `benchmark` APK, the Baseline Profile cuts cold startup by
+22.8–29.0% (180 → 139 ms home, 193 → 137 ms first-use) and cuts first-session
+10-switch `Library ↔ Torrents` frame latency from p90/p95/p99 27/32/57 ms down
+to 11/16/20 ms with 0 missed Vsync. All 330 JVM unit tests, 20 Python
+notice/release tests, and 103/103 API 35 emulator instrumented tests pass.
+
 Tactical [406](../tactical/406-android-ui-responsiveness.md) eliminates Android
 Compose navigation stalls and fixes load-bearing FFI, presentation, and
 large-list boundaries. `NavHost` uses instant transitions everywhere

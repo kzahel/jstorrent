@@ -3,6 +3,7 @@ package org.rstorrent.bootstrap
 import android.app.Application
 import android.content.Context
 import android.content.res.Configuration
+import android.content.res.Resources
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -39,9 +40,13 @@ object PlatformTrustBootstrap {
 }
 
 class RstorrentApplication : Application() {
-    override fun attachBaseContext(base: Context) {
-        super.attachBaseContext(ProductAppLanguage.wrap(base))
-    }
+    private val localizedResources = ProductAppLanguage.newResourcesCache()
+
+    // Keep the platform ContextImpl as baseContext: Android's ActivityThread
+    // casts Application.getBaseContext() to ContextImpl when dispatching
+    // manifest BroadcastReceivers (such as ProfileInstallReceiver).
+    override fun getResources(): Resources =
+        baseContext?.let(localizedResources::resolve) ?: super.getResources()
 
     override fun onCreate() {
         super.onCreate()

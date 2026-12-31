@@ -129,6 +129,8 @@ internal object ProductAppLanguage {
 
     fun wrap(context: Context): Context = LocaleContext(context)
 
+    fun newResourcesCache(): LocalizedResources = LocalizedResources()
+
     fun onConfigurationChanged(context: Context) {
         refreshFormattingLocale(context)
         changes.update { it + 1 }
@@ -166,13 +168,13 @@ internal object ProductAppLanguage {
         return current
     }
 
-    private class LocaleContext(base: Context) : ContextWrapper(base) {
+    internal class LocalizedResources {
         private var lastConfiguration: Configuration? = null
         private var lastResources: Resources? = null
         private var baseResourcesDuringProjection: Resources? = null
 
         @Synchronized
-        override fun getResources(): Resources {
+        fun resolve(baseContext: Context): Resources {
             // Display metrics on some devices ask this wrapper for resources
             // while Android is creating the configuration context below.
             baseResourcesDuringProjection?.let { return it }
@@ -192,5 +194,11 @@ internal object ProductAppLanguage {
                 baseResourcesDuringProjection = null
             }
         }
+    }
+
+    private class LocaleContext(base: Context) : ContextWrapper(base) {
+        private val localizedResources = LocalizedResources()
+
+        override fun getResources(): Resources = localizedResources.resolve(baseContext)
     }
 }
