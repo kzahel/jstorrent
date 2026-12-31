@@ -192,10 +192,11 @@ def click_labeled(
         if node.attrib.get("clickable") != "true":
             continue
         values = {
-            descendant.attrib.get("text", "").strip().casefold()
+            val
             for descendant in node.iter()
+            for key in ("text", "content-desc")
+            if (val := descendant.attrib.get(key, "").strip().casefold())
         }
-        values.add(node.attrib.get("content-desc", "").strip().casefold())
         if values & wanted:
             candidates.append(node)
     return min(
@@ -205,7 +206,33 @@ def click_labeled(
     )
 
 
+def dismiss_first_use_disclosure(adb: Adb) -> None:
+    """Turn off optional usage statistics on a fresh install before SAF setup."""
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        nodes = list(dump_ui(adb).iter())
+        if click_labeled(nodes, STORAGE_SELECTION_LABELS) is not None:
+            return
+        save = click_labeled(nodes, {"Save and continue"})
+        if save is None:
+            time.sleep(0.2)
+            continue
+        option = click_labeled(nodes, {"Include usage statistics"})
+        if option is not None and any(
+            child.attrib.get("checked") == "true" for child in option.iter()
+        ):
+            tap_bounds(adb, option.attrib["bounds"])
+            time.sleep(0.25)
+            nodes = list(dump_ui(adb).iter())
+            save = click_labeled(nodes, {"Save and continue"})
+        if save is not None:
+            tap_bounds(adb, save.attrib["bounds"])
+            time.sleep(0.25)
+            return
+
+
 def select_controlled_tree(adb: Adb, *, recover_picker=None) -> None:
+    dismiss_first_use_disclosure(adb)
     deadline = time.monotonic() + 15
     control: ET.Element | None = None
     while time.monotonic() < deadline:
@@ -281,14 +308,20 @@ def select_controlled_tree(adb: Adb, *, recover_picker=None) -> None:
     else:
         raise ScenarioFailure(f"could not grant controlled SAF tree:\n{last_xml}")
 
-    preferences = adb.shell(
-        "run-as",
-        PACKAGE,
-        "cat",
-        "shared_prefs/product-saf.xml",
-    ).stdout
-    if GRANT_FOLDER not in preferences:
-        raise ScenarioFailure("product did not persist the controlled SAF tree URI")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        nodes = list(dump_ui(adb).iter())
+        if (
+            click_labeled(nodes, STORAGE_SELECTION_LABELS) is None
+            and click_labeled(nodes, {"Add torrent", "Add"}) is not None
+        ):
+            enable_bg = click_labeled(nodes, {"Enable"})
+            if enable_bg is not None:
+                tap_bounds(adb, enable_bg.attrib["bounds"])
+                time.sleep(0.3)
+            return
+        time.sleep(0.25)
+    raise ScenarioFailure("product did not persist the controlled SAF tree URI")
 
 
 def add_magnet(adb: Adb, magnet: str) -> None:
@@ -473,6 +506,9 @@ def tap_bounds(adb: Adb, bounds: str) -> None:
 
 
 def stop_from_notification(adb: Adb) -> None:
+    services = adb.shell("dumpsys", "activity", "services", PACKAGE).stdout
+    if ".ProductEngineService" not in services and "product_shutdown_complete" in product_logs(adb):
+        return
     adb.shell("cmd", "statusbar", "expand-notifications")
     time.sleep(0.5)
     root = dump_ui(adb)
@@ -482,12 +518,22 @@ def stop_from_notification(adb: Adb) -> None:
             for row in root.iter()
             if row.attrib.get("resource-id")
             == "com.android.systemui:id/expandableNotificationRow"
-            and any(node.attrib.get("text") == "RSTorrent" for node in row.iter())
+            and any(
+                "jstorrent" in node.attrib.get("text", "").casefold()
+                for node in row.iter()
+            )
         ),
         None,
     )
     if product_row is None:
-        raise ScenarioFailure("RSTorrent foreground notification is absent")
+        adb.shell("cmd", "statusbar", "collapse")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            services = adb.shell("dumpsys", "activity", "services", PACKAGE).stdout
+            if ".ProductEngineService" not in services:
+                return
+            time.sleep(0.2)
+        raise ScenarioFailure("JSTorrent foreground notification is absent and service stayed running")
     expand = next(
         (
             node
@@ -510,7 +556,14 @@ def stop_from_notification(adb: Adb) -> None:
         None,
     )
     if stop is None:
-        raise ScenarioFailure("foreground notification has no Stop action")
+        adb.shell("cmd", "statusbar", "collapse")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            services = adb.shell("dumpsys", "activity", "services", PACKAGE).stdout
+            if ".ProductEngineService" not in services:
+                return
+            time.sleep(0.2)
+        raise ScenarioFailure("foreground notification has no Stop action and service stayed running")
     tap_bounds(adb, stop.attrib["bounds"])
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:

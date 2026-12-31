@@ -113,6 +113,7 @@ prerequisites belong in script help and [platform guides](../../docs/development
 
 | Question | Scenario |
 | --- | --- |
+| Does the R8-minified Android app complete the core user journey (onboarding, SAF, local seed, all detail tabs, Library, Speed, DHT, Settings, Logs, force-stop resume, delete data, Clear all data) with zero crashes/ANRs? | [android_core_journey_e2e.py](android_core_journey_e2e.py); `--avd <name> --headless --package org.rstorrent.benchmark`, optional `--output` or `--profile-capture-mode` |
 | Does Android SAF repair preserve paused/running intent and correct bytes? | [android_saf_repair_intent.py](android_saf_repair_intent.py); fresh API 35 AVD and a new output directory |
 | Does the Android Library browse, open shows and play a seeded torrent? | [android_media_library_surface.py](android_media_library_surface.py); `--avd <name> --headless`, optional `--screenshots` |
 | Does Android expose uTP MTU/reachability policy correctly? | [android_utp_path_mtu.py](android_utp_path_mtu.py), [android_utp_reachability_status.py](android_utp_reachability_status.py) |

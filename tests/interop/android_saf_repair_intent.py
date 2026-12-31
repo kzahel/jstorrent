@@ -144,6 +144,16 @@ def main() -> int:
                         time.sleep(.25)
                     raise ScenarioFailure(f"Timed out waiting for {label}")
 
+                def wait_storage_healthy(expected_folder: str, seconds=30):
+                    deadline = time.monotonic() + seconds
+                    while time.monotonic() < deadline:
+                        root = fresh_ui()
+                        texts = text_values(root)
+                        if expected_folder in texts and "Unavailable" not in texts and "Repair" not in texts:
+                            return root
+                        time.sleep(.25)
+                    raise ScenarioFailure(f"Timed out waiting for repaired folder {expected_folder}: {sorted(texts)}")
+
                 def launch():
                     adb.shell("am", "start", "-W", "-n", ui.ACTIVITY, timeout=30)
 
@@ -227,8 +237,8 @@ def main() -> int:
                 adb.run("reverse", f"tcp:{port}", f"tcp:{port}")
                 uri = magnet_uri(infohash, f"127.0.0.1:{port}")
                 adb.shell("am", "start", "-W", "-n", ui.ACTIVITY, "-a", "android.intent.action.VIEW", "-d", shlex.quote(uri))
-                wait_text("Magnet link from another app")
-                tap("Add")
+                wait_text("Add torrent")
+                tap("Choose files…")
                 wait_text("Download", 90)
                 snapshot("files-before-confirm")
                 tap("Download")
@@ -257,6 +267,7 @@ def main() -> int:
                 port = None
                 report["sourceClosedBeforeRepair"] = True
                 tap(filename)
+                tap("Status")
                 wait_text("Seeding")
                 tap("Pause")
                 wait_text("Paused")
@@ -272,11 +283,12 @@ def main() -> int:
                 snapshot("missing-storage")
                 tap("Repair")
                 picker(folder + "-relocated")
-                wait_text("Available")
+                wait_storage_healthy(folder + "-relocated")
                 snapshot("repaired-storage")
                 tap("Back")
                 tap("Back")
                 tap(filename)
+                tap("Status")
                 root = snapshot("after-paused-repair")
                 whole_hash(relocated + "/" + filename)
                 if "Paused" not in text_values(root):
@@ -284,6 +296,7 @@ def main() -> int:
                 shutdown("after-paused-repair")
                 launch()
                 tap(filename)
+                tap("Status")
                 wait_text("Paused")
                 snapshot("paused-cold-reopen")
                 tap("Resume")
@@ -297,16 +310,18 @@ def main() -> int:
                 tap("Storage")
                 tap("Repair")
                 picker(folder)
-                wait_text("Available")
+                wait_storage_healthy(folder)
                 tap("Back")
                 tap("Back")
                 tap(filename)
+                tap("Status")
                 wait_text("Seeding")
                 snapshot("after-running-repair")
                 whole_hash(payload_path)
                 shutdown("after-running-repair")
                 launch()
                 tap(filename)
+                tap("Status")
                 wait_text("Seeding")
                 snapshot("running-cold-reopen")
                 report.update(result="pass", pausedRepair="paused", runningRepair="seeding", coldReopen="both_preserved")

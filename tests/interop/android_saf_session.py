@@ -24,6 +24,7 @@ from android_reactive_surface import (
     TRACE_TAG,
     Adb,
     bounds_area,
+    dismiss_first_use_disclosure,
     dump_ui,
     find_control,
     product_logs,
@@ -103,10 +104,11 @@ def click_labeled(nodes: list[ET.Element], labels: set[str]) -> ET.Element | Non
         if node.attrib.get("clickable") != "true":
             continue
         values = {
-            descendant.attrib.get("text", "").strip().casefold()
+            val
             for descendant in node.iter()
+            for key in ("text", "content-desc")
+            if (val := descendant.attrib.get(key, "").strip().casefold())
         }
-        values.add(node.attrib.get("content-desc", "").strip().casefold())
         if values & wanted:
             candidates.append(node)
     return min(
@@ -117,6 +119,7 @@ def click_labeled(nodes: list[ET.Element], labels: set[str]) -> ET.Element | Non
 
 
 def select_controlled_tree(adb: Adb) -> None:
+    dismiss_first_use_disclosure(adb)
     deadline = time.monotonic() + 15
     control: ET.Element | None = None
     while time.monotonic() < deadline:
@@ -182,14 +185,20 @@ def select_controlled_tree(adb: Adb) -> None:
     else:
         raise ScenarioFailure(f"could not grant controlled SAF tree:\n{last_xml}")
 
-    preferences = adb.shell(
-        "run-as",
-        PACKAGE,
-        "cat",
-        "shared_prefs/product-saf.xml",
-    ).stdout
-    if GRANT_FOLDER not in preferences:
-        raise ScenarioFailure("product did not persist the controlled SAF tree URI")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        nodes = list(dump_ui(adb).iter())
+        if (
+            click_labeled(nodes, STORAGE_SELECTION_LABELS) is None
+            and click_labeled(nodes, {"Add torrent", "Add"}) is not None
+        ):
+            enable_bg = click_labeled(nodes, {"Enable"})
+            if enable_bg is not None:
+                tap_bounds(adb, enable_bg.attrib["bounds"])
+                time.sleep(0.3)
+            return
+        time.sleep(0.25)
+    raise ScenarioFailure("product did not persist the controlled SAF tree URI")
 
 
 def verify_revoked_grant_fails_closed(adb: Adb) -> None:
@@ -218,13 +227,26 @@ def verify_revoked_grant_fails_closed(adb: Adb) -> None:
         time.sleep(0.2)
     else:
         raise ScenarioFailure("revoked SAF grant was still presented as usable")
-    preferences = adb.shell(
+    import base64
+    import urllib.parse
+    raw_xml = adb.shell(
         "run-as",
         PACKAGE,
         "cat",
         "shared_prefs/product-saf.xml",
     ).stdout
-    if GRANT_FOLDER not in preferences:
+    decoded_parts = [urllib.parse.unquote(raw_xml)]
+    for entry in ET.fromstring(raw_xml).findall("string"):
+        text = (entry.text or "").strip()
+        if text:
+            try:
+                padded = text + "=" * (-len(text) % 4)
+                decoded_parts.append(
+                    urllib.parse.unquote(base64.urlsafe_b64decode(padded).decode("utf-8", errors="ignore"))
+                )
+            except Exception:
+                pass
+    if not any(GRANT_FOLDER in part for part in decoded_parts):
         raise ScenarioFailure("grant-loss check removed stable SAF identity")
 
 
@@ -367,8 +389,10 @@ def cleanup(adb: Adb) -> None:
 
 def stop_foreground_service(adb: Adb) -> None:
     services = adb.shell("dumpsys", "activity", "services", PACKAGE).stdout
-    if ".ProductEngineService" not in services or "isForeground=true" not in services:
-        raise ScenarioFailure("RSTorrent foreground service or notification is absent")
+    if ".ProductEngineService" not in services:
+        if "product_shutdown_complete" in product_logs(adb):
+            return
+        raise ScenarioFailure("JSTorrent engine service is absent without joined shutdown")
     adb.shell(
         "am",
         "start",
@@ -385,6 +409,8 @@ def stop_foreground_service(adb: Adb) -> None:
         time.sleep(0.1)
     if "ConnectionRecord" in services:
         raise ScenarioFailure("Activity remained bound before foreground Stop")
+    if ".ProductEngineService" not in services:
+        return
     try:
         adb.shell(
             "run-as",

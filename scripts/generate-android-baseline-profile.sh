@@ -3,32 +3,39 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() {
-    echo "Usage: ${0##*/} [--serial <adb-serial>]"
+    echo "Usage: ${0##*/} [--serial <adb-serial>] [--basic]"
     echo "Build with :app:assembleBenchmark first. Use an unlocked device with the app in English and shell access to ART profile dumps."
+    echo "By default runs the seeded local-libtorrent UI journey (tests/interop/android_core_journey_e2e.py) when uv is available; pass --basic for empty-state navigation only."
 }
 
 serial=""
-case "${1:-}" in
-    -h|--help) usage; exit 0 ;;
-    --serial)
-        if [[ $# != 2 || -z "${2:-}" || "$2" == -* ]]; then
-            usage >&2
-            exit 2
-        fi
-        serial="$2"
-        ;;
-    "")
-        if (( $# != 0 )); then usage >&2; exit 2; fi
-        ;;
-    *) usage >&2; exit 2 ;;
-esac
+basic_mode="0"
+while (( $# > 0 )); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --serial)
+            if (( $# < 2 )) || [[ -z "${2:-}" || "$2" == -* ]]; then
+                usage >&2
+                exit 2
+            fi
+            serial="$2"
+            shift 2
+            ;;
+        --basic)
+            basic_mode="1"
+            shift
+            ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
 
 source "$repo_root/scripts/dev-env.sh"
 
-python3 - "$repo_root" "$serial" <<'PY'
+python3 - "$repo_root" "$serial" "$basic_mode" <<'PY'
 from collections import defaultdict
 import json
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -37,7 +44,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
-root, serial = Path(sys.argv[1]), sys.argv[2]
+root, serial, basic_mode = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
 app = root / "clients/android/app"
 apk = app / "build/outputs/apk/benchmark/app-benchmark.apk"
 mapping = app / "build/outputs/mapping/benchmark/mapping.txt"
@@ -129,7 +136,38 @@ def tap(node):
     adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
 
 
+def exercise_seeded():
+    journey = root / "tests/interop/android_core_journey_e2e.py"
+    uv = shutil.which("uv")
+    if basic_mode or not uv or not journey.is_file():
+        return False
+    print("Running seeded core-journey profile capture...", flush=True)
+    completed = subprocess.run(
+        [
+            uv,
+            "run",
+            "--project",
+            str(root / "tests/interop"),
+            "--locked",
+            "python",
+            str(journey),
+            "--serial",
+            serial,
+            "--package",
+            package,
+            "--profile-capture-mode",
+        ],
+        cwd=root,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"Seeded profile journey failed with exit code {completed.returncode}")
+    return True
+
+
 def exercise():
+    if exercise_seeded():
+        return
     start = adb("shell", "am", "start", "-W", "-n", f"{package}/org.rstorrent.bootstrap.MainActivity")
     if "Status: ok" not in start:
         raise RuntimeError(f"Benchmark launch failed: {start}")
@@ -279,6 +317,9 @@ try:
 
     seed_text, _, _ = output.read_text(encoding="utf-8").partition("\n" + capture_header)
     print(adb("install", "-r", str(apk)), flush=True)
+    # Reset app data before writing ProfileInstaller's skip file so the seeded
+    # journey exercises fresh onboarding and SAF selection without wiping it.
+    adb("shell", "pm", "clear", package)
     profile_broadcast("SKIP_FILE", 10, "--es", "EXTRA_SKIP_FILE_OPERATION", "WRITE_SKIP_FILE")
     try:
         adb("shell", "am", "force-stop", package)
@@ -301,6 +342,10 @@ try:
             adb("pull", dump_path, str(dump_file))
             rules = source_rules(dump_file.read_text(encoding="utf-8"))
     finally:
+        try:
+            adb("shell", "rm", "-rf", "/sdcard/Download/JSTorrentCoreJourney")
+        except subprocess.SubprocessError:
+            pass
         try:
             profile_broadcast("SKIP_FILE", 11, "--es", "EXTRA_SKIP_FILE_OPERATION", "DELETE_SKIP_FILE")
         except (RuntimeError, subprocess.SubprocessError, OSError) as error:
