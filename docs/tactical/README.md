@@ -1,5 +1,10 @@
 # Implementation Tactical Docs
 
+- [407 — Android Compose 1.10 upgrade, service/activity decomposition, and Baseline Profiles](407-android-compose-1-10-decomposition-and-baseline-profiles.md)
+  upgrades `compose-bom` to `2026.01.01` (Compose 1.10.2), decomposes
+  `MainActivity.kt` and `ProductEngineService.kt` into cohesive collaborators,
+  and ships generated Android Baseline Profiles for release builds.
+
 - [406 — Android UI responsiveness and load-bearing presentation boundaries](406-android-ui-responsiveness.md)
   fixes NavHost's 700 ms pop input hole (instant transitions everywhere),
   decouples ViewHub subscriptions from the Rust service mutex, splits
